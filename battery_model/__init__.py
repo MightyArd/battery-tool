@@ -1,0 +1,3 @@
+"""
+Battery modelling core package.
+"""
