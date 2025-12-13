@@ -1,0 +1,14 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Streamlit
+.streamlit/
+
+# OS / Editor
+.vscode/
+.DS_Store
+
+# Data outputs
+*.log
