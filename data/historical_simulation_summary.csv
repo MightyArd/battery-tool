@@ -1,0 +1,9 @@
+strategy,battery,capacity_kwh,installed_cost_aud,avg_saving_aud,min_saving_aud,max_saving_aud,avg_payback_years
+Self-consumption,5 kWh,5.0,6000,237.37,217.92,250.71,25.3
+Self-consumption,10 kWh,10.0,10000,363.82,356.7,375.3,27.5
+Self-consumption,13.5 kWh,13.5,13500,407.7,400.56,417.84,33.1
+Self-consumption,15 kWh,15.0,15000,421.13,414.26,430.75,35.6
+Spot arbitrage,5 kWh,5.0,6000,128.89,93.78,189.48,46.6
+Spot arbitrage,10 kWh,10.0,10000,180.84,115.67,299.54,55.3
+Spot arbitrage,13.5 kWh,13.5,13500,196.41,116.73,338.39,68.7
+Spot arbitrage,15 kWh,15.0,15000,205.68,117.1,364.38,72.9
