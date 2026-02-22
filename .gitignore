@@ -1,14 +1,8 @@
-# Python
+# .gitignore
 .venv/
 __pycache__/
 *.pyc
-
-# Streamlit
-.streamlit/
-
-# OS / Editor
-.vscode/
-.DS_Store
-
-# Data outputs
-*.log
+data/aemo_cache/
+data/*.parquet
+results/
+*.parquet
