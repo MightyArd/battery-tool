@@ -1,12 +1,14 @@
 """
-Battery Storage Simulation Tool — Streamlit App  (v2)
+Battery Storage Simulation Tool — Streamlit App  (v3)
 =====================================================
-Loads real household solar, grid, and EV data from local CSVs, runs a
-deterministic interval-by-interval battery simulation, and presents
-financial and operational results via interactive Plotly charts.
+Loads household solar, grid, and EV data and runs a deterministic
+interval-by-interval battery simulation across five operational
+paradigms, presenting financial and operational results via
+interactive Plotly charts.
 
-Data pipeline mirrors the canonical battery_model modules but is
-self-contained (no relative imports) so Streamlit can run it standalone.
+Primary data path: processed Parquet files (interval_truth_5min.parquet
+or typical_year_5min.parquet) produced by the pipeline scripts.
+Fallback: raw CSVs (slow — requires full DST-correction pipeline).
 
 Usage:
     streamlit run app.py
@@ -29,7 +31,7 @@ import streamlit as st
 # ─────────────────────────────────────────────────────────────────────
 st.set_page_config(
     page_title="Battery Storage Simulator",
-    page_icon="\U0001F50B",
+    page_icon="🔋",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -42,9 +44,12 @@ _DEFAULT_DATA_DIR = os.environ.get(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"),
 )
 
-DEFAULT_IMPORT_RATE   = 0.28
+DEFAULT_FLAT_RATE     = 0.30
+DEFAULT_PEAK_RATE     = 0.48
+DEFAULT_OFFPEAK_RATE  = 0.22
 DEFAULT_EXPORT_RATE   = 0.05
 DEFAULT_DAILY_SUPPLY  = 1.05
+DEFAULT_DEGRAD_COST   = 0.12   # $/kWh throughput
 
 # ─────────────────────────────────────────────────────────────────────
 # Colour palette
@@ -87,7 +92,7 @@ def _expand_30min_to_5min(df_30, ts_col, energy_col):
     return df5
 
 
-# --- DST neutralisation -------------------------------------------
+# --- DST neutralisation (CSV path only) ----------------------------
 
 def _first_sunday(year, month):
     from datetime import date, timedelta
@@ -115,7 +120,7 @@ def _to_dst_neutral(ts):
     return t - pd.to_timedelta(mask.astype(int), unit="h")
 
 
-# --- Jemena loaders ------------------------------------------------
+# --- Jemena CSV loader (fallback path) -----------------------------
 
 _START_TIME_RE = re.compile(r"^\d{1,2}:\d{2}$")
 
@@ -125,7 +130,8 @@ def _load_jemena_split_file(csv_path):
     df.columns = [c.strip() for c in df.columns]
     start_time_cols = [c for c in df.columns if _START_TIME_RE.match(c.strip())]
     if len(start_time_cols) != 48:
-        raise ValueError(f"Expected 48 half-hour columns in {csv_path}, found {len(start_time_cols)}")
+        raise ValueError(
+            f"Expected 48 half-hour columns in {csv_path}, found {len(start_time_cols)}")
     raw_dates = df["Date"].astype(str).str.strip()
     parsed = pd.to_datetime(raw_dates, format="%Y%m%d", errors="coerce")
     if parsed.isna().any():
@@ -145,45 +151,34 @@ def _load_jemena_split_file(csv_path):
 
 
 def load_jemena_30min(import_csv, export_csv):
-    imp = _load_jemena_split_file(import_csv).rename(columns={"kwh_30min": "grid_import_kwh"})
-    exp = _load_jemena_split_file(export_csv).rename(columns={"kwh_30min": "grid_export_kwh"})
+    imp = _load_jemena_split_file(import_csv).rename(
+        columns={"kwh_30min": "grid_import_kwh"})
+    exp = _load_jemena_split_file(export_csv).rename(
+        columns={"kwh_30min": "grid_export_kwh"})
     merged = imp.merge(exp, on="timestamp", how="outer").fillna(0.0)
-    merged = _ensure_monotonic_unique(merged, "timestamp")
-    return merged[["timestamp", "grid_import_kwh", "grid_export_kwh"]]
+    return _ensure_monotonic_unique(merged, "timestamp")[
+        ["timestamp", "grid_import_kwh", "grid_export_kwh"]]
 
 
-# --- Solar loader --------------------------------------------------
-
-def load_solar_30min(csv_path):
+def load_solar_5min_from_csv(csv_path):
     df = pd.read_csv(csv_path)
-    power_col = None
-    for c in df.columns:
-        if "active power" in c.lower() and "(kw" in c.lower():
-            power_col = c
-            break
-    if power_col is None:
-        for c in df.columns:
-            if c != "Time" and "(kw" in c.lower():
-                power_col = c
-                break
+    power_col = next(
+        (c for c in df.columns if "active power" in c.lower() and "(kw" in c.lower()),
+        next((c for c in df.columns if c != "Time" and "(kw" in c.lower()), None)
+    )
     if power_col is None:
         raise ValueError("No kW power column found in Solar CSV")
     ts = pd.to_datetime(df["Time"], dayfirst=True, errors="coerce", format="mixed")
     df = df.copy()
-    df["timestamp"] = ts
+    df["timestamp"] = _to_dst_neutral(ts)
     df = df.dropna(subset=["timestamp"]).sort_values("timestamp")
-    df["timestamp"] = _to_dst_neutral(df["timestamp"])
     power_kw = pd.to_numeric(df[power_col], errors="coerce").fillna(0.0)
-    df["pv_kwh"] = power_kw * (5.0 / 60.0)
-    df = df.set_index("timestamp")
-    solar_30 = df["pv_kwh"].resample("30min").sum().reset_index()
-    solar_30.columns = ["timestamp", "pv_kwh"]
-    return solar_30
+    df["pv_generation_kwh"] = power_kw * (5.0 / 60.0)
+    return df[["timestamp", "pv_generation_kwh"]].groupby(
+        "timestamp", as_index=False).sum()
 
 
-# --- EV loader -----------------------------------------------------
-
-def load_ev_30min(csv_path):
+def load_ev_5min_from_csv(csv_path):
     df = pd.read_csv(csv_path)
     df.columns = [c.strip() for c in df.columns]
     df["start_ts"] = pd.to_datetime(df["Start"], errors="coerce")
@@ -193,54 +188,92 @@ def load_ev_30min(csv_path):
     df = df[df["end_ts"] > df["start_ts"]].copy()
     if df.empty:
         return pd.DataFrame(columns=["timestamp", "ev_kwh"])
-    start = df["start_ts"].min().floor("30min")
-    end = df["end_ts"].max().ceil("30min")
-    idx = pd.date_range(start + pd.Timedelta("30min"), end, freq="30min")
+    step = pd.Timedelta("5min")
+    start = df["start_ts"].min().floor("5min")
+    end = df["end_ts"].max().ceil("5min")
+    idx = pd.date_range(start + step, end, freq="5min")
     ev = pd.DataFrame({"timestamp": idx, "ev_kwh": 0.0})
-    step = pd.Timedelta("30min")
     for row in df.itertuples(index=False):
         s, e, energy = row.start_ts, row.end_ts, float(row.energy_kwh)
         if energy <= 0:
             continue
-        first_end = s.floor("30min") + step
-        last_end = e.ceil("30min")
-        interval_ends = pd.date_range(first_end, last_end, freq="30min")
+        first_end = s.floor("5min") + step
+        last_end = e.ceil("5min")
+        interval_ends = pd.date_range(first_end, last_end, freq="5min")
         if len(interval_ends) == 0:
             continue
-        overlaps = []
-        for t_end in interval_ends:
-            t_start = t_end - step
-            ov = max(pd.Timedelta(0), min(t_end, e) - max(t_start, s))
-            overlaps.append(ov.total_seconds())
-        overlaps = np.array(overlaps, dtype=float)
+        overlaps = np.array([
+            max(pd.Timedelta(0), min(t, e) - max(t - step, s)).total_seconds()
+            for t in interval_ends
+        ], dtype=float)
         total = overlaps.sum()
         if total <= 0:
             continue
-        alloc = energy * overlaps / total
-        tmp = pd.DataFrame({"timestamp": interval_ends, "alloc": alloc})
+        tmp = pd.DataFrame({"timestamp": interval_ends, "alloc": energy * overlaps / total})
         ev = ev.merge(tmp, on="timestamp", how="left")
-        ev["ev_kwh"] = ev["ev_kwh"] + ev["alloc"].fillna(0.0)
+        ev["ev_kwh"] += ev["alloc"].fillna(0.0)
         ev = ev.drop(columns=["alloc"])
     return _ensure_monotonic_unique(ev, "timestamp")
 
 
-# --- Canonical merge -----------------------------------------------
+# --- Canonical dataset builders ------------------------------------
 
-def load_canonical_dataset(solar_csv, jemena_imp_csv, jemena_exp_csv, ev_csv):
-    grid = load_jemena_30min(jemena_imp_csv, jemena_exp_csv)
-    solar = load_solar_30min(solar_csv)
-    ev = load_ev_30min(ev_csv) if os.path.exists(ev_csv) else pd.DataFrame(columns=["timestamp", "ev_kwh"])
-    df = grid.merge(solar, on="timestamp", how="left")
-    df = df.merge(ev, on="timestamp", how="left")
+def load_from_parquet(parquet_path: str) -> pd.DataFrame:
+    """Load and normalise a processed parquet file (interval truth or typical year)."""
+    df = pd.read_parquet(parquet_path)
+    df["timestamp"] = pd.to_datetime(df["timestamp"])
+    df = df.sort_values("timestamp").reset_index(drop=True)
+
+    # Normalise column names to app-internal convention
+    rename = {
+        "pv_generation_kwh": "pv_kwh",
+        "load_non_ev_kwh":   "non_ev_load_kwh",
+        "non_ev_kwh":        "non_ev_load_kwh",
+    }
+    df = df.rename(columns={k: v for k, v in rename.items() if k in df.columns})
+
+    # Ensure required columns exist
+    if "pv_kwh" not in df.columns:
+        df["pv_kwh"] = 0.0
+    if "ev_kwh" not in df.columns:
+        df["ev_kwh"] = 0.0
+    if "non_ev_load_kwh" not in df.columns and "load_total_kwh" in df.columns:
+        df["non_ev_load_kwh"] = df["load_total_kwh"] - df["ev_kwh"]
+    if "load_total_kwh" not in df.columns:
+        df["load_total_kwh"] = df.get("non_ev_load_kwh", 0.0) + df["ev_kwh"]
+    if "grid_import_kwh" not in df.columns:
+        df["grid_import_kwh"] = 0.0
+    if "grid_export_kwh" not in df.columns:
+        df["grid_export_kwh"] = 0.0
+
+    df["non_ev_load_kwh"] = df["non_ev_load_kwh"].clip(lower=0.0)
+    df["year"] = df["timestamp"].dt.year
+    return df
+
+
+def load_from_csvs(solar_csv, jemena_imp_csv, jemena_exp_csv, ev_csv) -> pd.DataFrame:
+    """Build 5-minute canonical dataset from raw CSVs (slow path)."""
+    grid30 = load_jemena_30min(jemena_imp_csv, jemena_exp_csv)
+    imp5 = _expand_30min_to_5min(grid30, "timestamp", "grid_import_kwh")
+    exp5 = _expand_30min_to_5min(grid30, "timestamp", "grid_export_kwh")
+    grid5 = imp5.merge(exp5, on="timestamp", how="outer").fillna(0.0)
+
+    solar5 = load_solar_5min_from_csv(solar_csv)
+    ev5 = (load_ev_5min_from_csv(ev_csv) if os.path.exists(ev_csv)
+           else pd.DataFrame(columns=["timestamp", "ev_kwh"]))
+
+    df = grid5.merge(solar5, on="timestamp", how="left").merge(
+        ev5, on="timestamp", how="left")
     df["pv_kwh"] = df["pv_kwh"].fillna(0.0)
     df["ev_kwh"] = df["ev_kwh"].fillna(0.0)
-    df["household_load_kwh"] = (
-        df["grid_import_kwh"] - df["grid_export_kwh"] + df["pv_kwh"]
+
+    df["non_ev_load_kwh"] = (
+        df["grid_import_kwh"] + df["pv_kwh"] - df["grid_export_kwh"]
     ).clip(lower=0.0)
-    df["total_load_kwh"] = df["household_load_kwh"] + df["ev_kwh"]
+    df["load_total_kwh"] = df["non_ev_load_kwh"] + df["ev_kwh"]
     df["year"] = df["timestamp"].dt.year
-    df = df.sort_values("timestamp").reset_index(drop=True)
-    return df
+    return _ensure_monotonic_unique(df, "timestamp").sort_values(
+        "timestamp").reset_index(drop=True)
 
 
 def load_historical_results(path):
@@ -250,7 +283,7 @@ def load_historical_results(path):
 
 
 # =====================================================================
-# BATTERY SIMULATION ENGINE
+# CONFIGURATION DATACLASSES
 # =====================================================================
 
 @dataclass
@@ -263,37 +296,39 @@ class BatteryConfig:
     discharge_rate_kw: float = 5.0
     round_trip_efficiency: float = 0.90
     installed_cost_aud: float = 10000.0
+    degradation_cost_per_kwh: float = DEFAULT_DEGRAD_COST
 
     @property
-    def min_soc_kwh(self):
-        return self.capacity_kwh * self.min_soc_pct / 100.0
-
+    def min_soc_kwh(self): return self.capacity_kwh * self.min_soc_pct / 100.0
     @property
-    def max_soc_kwh(self):
-        return self.capacity_kwh * self.max_soc_pct / 100.0
-
+    def max_soc_kwh(self): return self.capacity_kwh * self.max_soc_pct / 100.0
     @property
-    def initial_soc_kwh(self):
-        return self.capacity_kwh * self.initial_soc_pct / 100.0
-
+    def initial_soc_kwh(self): return self.capacity_kwh * self.initial_soc_pct / 100.0
     @property
-    def usable_kwh(self):
-        return self.max_soc_kwh - self.min_soc_kwh
+    def usable_kwh(self): return self.max_soc_kwh - self.min_soc_kwh
+    @property
+    def one_way_efficiency(self): return self.round_trip_efficiency ** 0.5
 
 
 @dataclass
 class TariffConfig:
-    import_rate: float = DEFAULT_IMPORT_RATE
+    flat_rate: float = DEFAULT_FLAT_RATE
+    peak_rate: float = DEFAULT_PEAK_RATE
+    offpeak_rate: float = DEFAULT_OFFPEAK_RATE
     export_rate: float = DEFAULT_EXPORT_RATE
     daily_supply: float = DEFAULT_DAILY_SUPPLY
+    peak_start_hour: int = 15
+    peak_end_hour: int = 21
 
+    def is_peak(self, hour: int, dow: int) -> bool:
+        if dow >= 5:  # weekend
+            return False
+        return self.peak_start_hour <= hour < self.peak_end_hour
 
-@dataclass
-class TOUWindows:
-    off_peak_start: int = 0
-    off_peak_end: int = 6
-    peak_start: int = 15
-    peak_end: int = 21
+    def import_rate(self, hour: int, dow: int, scenario: str) -> float:
+        if scenario == "tou":
+            return self.peak_rate if self.is_peak(hour, dow) else self.offpeak_rate
+        return self.flat_rate
 
 
 @dataclass
@@ -305,19 +340,29 @@ class FinanceConfig:
     residual_value_pct: float = 0.0
 
 
+# =====================================================================
+# SIMULATION RESULTS
+# =====================================================================
+
 @dataclass
 class SimResult:
     timestamps: np.ndarray
     pv_kwh: np.ndarray
-    load_kwh: np.ndarray
+    non_ev_load_kwh: np.ndarray
     ev_kwh: np.ndarray
+    load_kwh: np.ndarray
     soc_kwh: np.ndarray
     battery_charge_kwh: np.ndarray
     battery_discharge_kwh: np.ndarray
+    charge_consumed_kwh: np.ndarray      # bus-side charge energy (after efficiency)
+    discharge_delivered_kwh: np.ndarray  # bus-side discharge energy (after efficiency)
     grid_import_kwh: np.ndarray
     grid_export_kwh: np.ndarray
     baseline_import_kwh: np.ndarray
     baseline_export_kwh: np.ndarray
+    import_price: np.ndarray
+    spot_price: np.ndarray
+    vpp_event: np.ndarray
 
 
 @dataclass
@@ -334,173 +379,419 @@ class SimSummary:
     baseline_export_kwh: float
     battery_import_kwh: float
     battery_export_kwh: float
-    baseline_cost: float
-    battery_cost: float
-    annual_saving: float
+    baseline_net_cost: float
+    battery_net_cost: float
+    bill_savings: float
+    vpp_revenue: float
+    degradation_cost: float
+    net_annual_benefit: float
     simple_payback_years: float
     cycles: float
     self_sufficiency_pct: float
     self_consumption_pct: float
+    grid_charge_pct: float
+    effective_value_per_kwh: float
+
+    @property
+    def annual_saving(self):  # backwards compatibility
+        return self.net_annual_benefit
 
 
-# --- Strategy functions -------------------------------------------
+# =====================================================================
+# BATTERY DISPATCH STRATEGIES
+# =====================================================================
 
-def _self_consumption_strategy(pv, load, soc, cfg, interval_hours, hour, tou):
+def _passive_strategy(ctx):
+    """Rule-based: charge from PV surplus, discharge to cover deficit. No optimisation."""
+    pv, load, soc = ctx["pv"], ctx["load"], ctx["soc"]
+    cfg, dt = ctx["cfg"], ctx["dt"]
     net = pv - load
     if net > 0:
-        headroom = cfg.max_soc_kwh - soc
-        max_charge_kwh = min(net * interval_hours, headroom,
-                             cfg.charge_rate_kw * interval_hours)
-        return max_charge_kwh / interval_hours if interval_hours > 0 else 0.0
+        return min(net / dt, cfg.charge_rate_kw,
+                   (cfg.max_soc_kwh - soc) / dt)
     else:
-        deficit_kw = abs(net)
-        available = soc - cfg.min_soc_kwh
-        max_discharge_kwh = min(deficit_kw * interval_hours, available,
-                                cfg.discharge_rate_kw * interval_hours)
-        return -(max_discharge_kwh / interval_hours) if interval_hours > 0 else 0.0
+        return -min(abs(net) / dt, cfg.discharge_rate_kw,
+                    max(0.0, soc - cfg.min_soc_kwh) / dt)
 
 
-def _spot_arbitrage_strategy(pv, load, soc, cfg, interval_hours, hour, tou):
+def _pv_buffer_strategy(ctx):
+    """Self-consumption: absorb PV surplus, discharge to cover deficit. Never grid-charge."""
+    pv, load, soc = ctx["pv"], ctx["load"], ctx["soc"]
+    cfg, dt = ctx["cfg"], ctx["dt"]
     net = pv - load
-    if tou.off_peak_start <= hour < tou.off_peak_end:
-        headroom = cfg.max_soc_kwh - soc
-        max_charge_kwh = min(headroom, cfg.charge_rate_kw * interval_hours)
-        return max_charge_kwh / interval_hours if interval_hours > 0 else 0.0
-    elif tou.peak_start <= hour < tou.peak_end:
-        available = soc - cfg.min_soc_kwh
-        max_discharge_kwh = min(available, cfg.discharge_rate_kw * interval_hours)
-        return -(max_discharge_kwh / interval_hours) if interval_hours > 0 else 0.0
-    elif net > 0:
-        headroom = cfg.max_soc_kwh - soc
-        max_charge_kwh = min(net * interval_hours, headroom,
-                             cfg.charge_rate_kw * interval_hours)
-        return max_charge_kwh / interval_hours if interval_hours > 0 else 0.0
-    else:
-        return 0.0
-
-
-def _time_of_use_strategy(pv, load, soc, cfg, interval_hours, hour, tou):
-    net = pv - load
-    if tou.peak_start <= hour < tou.peak_end:
-        if net < 0:
-            deficit_kw = abs(net)
-            available = soc - cfg.min_soc_kwh
-            max_discharge_kwh = min(deficit_kw * interval_hours, available,
-                                    cfg.discharge_rate_kw * interval_hours)
-            return -(max_discharge_kwh / interval_hours) if interval_hours > 0 else 0.0
-        return 0.0
     if net > 0:
-        headroom = cfg.max_soc_kwh - soc
-        max_charge_kwh = min(net * interval_hours, headroom,
-                             cfg.charge_rate_kw * interval_hours)
-        return max_charge_kwh / interval_hours if interval_hours > 0 else 0.0
+        return min(net / dt, cfg.charge_rate_kw,
+                   (cfg.max_soc_kwh - soc) / dt)
+    else:
+        return -min(abs(net) / dt, cfg.discharge_rate_kw,
+                    max(0.0, soc - cfg.min_soc_kwh) / dt)
+    # Note: Passive and PV Buffer have identical battery logic — the
+    # distinction is in how EV load is scheduled (FixedTiming vs SolarAligned).
+    # In the app the EV schedule is static, so the battery behaviour is
+    # identical. run_scenarios.py uses the full EV scheduler hierarchy.
+
+
+def _tou_strategy(ctx):
+    """ToU optimiser: charge off-peak (grid), discharge peak. Never use spot prices."""
+    pv, load, soc = ctx["pv"], ctx["load"], ctx["soc"]
+    cfg, dt, tariff = ctx["cfg"], ctx["dt"], ctx["tariff"]
+    hour, dow = ctx["hour"], ctx["dow"]
+    net = pv - load
+
+    # Always absorb PV surplus first
+    if net > 0:
+        return min(net / dt, cfg.charge_rate_kw,
+                   (cfg.max_soc_kwh - soc) / dt)
+
+    # Peak: discharge to cover deficit
+    if tariff.is_peak(hour, dow):
+        return -min(abs(net) / dt, cfg.discharge_rate_kw,
+                    max(0.0, soc - cfg.min_soc_kwh) / dt)
+
+    # Off-peak: grid-charge if spread justifies it
+    spread = tariff.peak_rate - tariff.offpeak_rate
+    min_spread = 2.0 * cfg.degradation_cost_per_kwh / cfg.one_way_efficiency
+    if spread >= min_spread:
+        headroom_kw = (cfg.max_soc_kwh - soc) / dt
+        return min(headroom_kw, cfg.charge_rate_kw)
+
     return 0.0
 
 
+def _wholesale_strategy(ctx):
+    """Wholesale arbitrage: charge cheap intervals, discharge expensive. Uses spot price."""
+    pv, load, soc = ctx["pv"], ctx["load"], ctx["soc"]
+    cfg, dt = ctx["cfg"], ctx["dt"]
+    spot = ctx.get("spot", float("nan"))
+    plan_charge = ctx.get("plan_charge", False)
+    plan_discharge = ctx.get("plan_discharge", False)
+    net = pv - load
+
+    if net > 0:
+        if plan_charge:
+            return min(cfg.charge_rate_kw, (cfg.max_soc_kwh - soc) / dt)
+        return min(net / dt, cfg.charge_rate_kw, (cfg.max_soc_kwh - soc) / dt)
+
+    if plan_discharge:
+        return -min(cfg.discharge_rate_kw, max(0.0, soc - cfg.min_soc_kwh) / dt)
+
+    if plan_charge:
+        return min(cfg.charge_rate_kw, max(0.0, cfg.max_soc_kwh - soc) / dt)
+
+    # Opportunistic discharge for load coverage
+    return -min(abs(net) / dt, cfg.discharge_rate_kw,
+                max(0.0, soc - cfg.min_soc_kwh) / dt)
+
+
+def _vpp_strategy(ctx):
+    """VPP: ToU base strategy with external discharge override during events."""
+    if ctx.get("vpp_event", False):
+        cfg, soc, dt = ctx["cfg"], ctx["soc"], ctx["dt"]
+        return -min(cfg.discharge_rate_kw, max(0.0, soc - cfg.min_soc_kwh) / dt)
+    if ctx.get("vpp_buffer", False):
+        cfg, soc, dt = ctx["cfg"], ctx["soc"], ctx["dt"]
+        return min(cfg.charge_rate_kw, max(0.0, cfg.max_soc_kwh - soc) / dt)
+    return _tou_strategy(ctx)
+
+
 STRATEGIES = {
-    "Self-consumption": _self_consumption_strategy,
-    "Spot arbitrage": _spot_arbitrage_strategy,
-    "Time-of-use optimised": _time_of_use_strategy,
+    "Passive":                _passive_strategy,
+    "PV Buffer":              _pv_buffer_strategy,
+    "ToU Optimised":          _tou_strategy,
+    "Wholesale (Amber-style)": _wholesale_strategy,
+    "VPP":                    _vpp_strategy,
+}
+
+# Map old strategy names to new names for backwards compatibility
+STRATEGY_ALIAS = {
+    "Self-consumption":      "PV Buffer",
+    "Spot arbitrage":        "Wholesale (Amber-style)",
+    "Time-of-use optimised": "ToU Optimised",
 }
 
 
-def run_simulation(df, battery, tariff, strategy_name="Self-consumption",
-                   years=None, tou=TOUWindows()):
+def _build_wholesale_day_plan(day_prices: pd.Series, cfg: BatteryConfig,
+                               dt: float) -> Tuple[set, set]:
+    """Identify charge and discharge intervals for a single day."""
+    if day_prices.empty:
+        return set(), set()
+
+    eta = cfg.one_way_efficiency
+    min_spread = (cfg.degradation_cost_per_kwh / eta) + (cfg.degradation_cost_per_kwh * eta)
+
+    usable = cfg.usable_kwh
+    n_charge = max(1, int(np.ceil(usable / (cfg.charge_rate_kw * dt))))
+    n_discharge = max(1, int(np.ceil(usable / (cfg.discharge_rate_kw * dt))))
+
+    sorted_asc = day_prices.sort_values()
+    sorted_desc = day_prices.sort_values(ascending=False)
+    charge_ts = set(sorted_asc.head(n_charge).index)
+    discharge_ts = set(sorted_desc.head(n_discharge).index)
+
+    avg_c = sorted_asc.head(n_charge).mean()
+    avg_d = sorted_desc.head(n_discharge).mean()
+    if (avg_d - avg_c) < min_spread:
+        return set(), set()
+
+    return charge_ts, discharge_ts
+
+
+def _build_vpp_events(timestamps: pd.DatetimeIndex, tariff: TariffConfig,
+                       events_per_year: int = 30, event_mins: int = 60,
+                       buffer_mins: int = 60, seed: int = 42) -> Tuple[set, set]:
+    """Generate a deterministic VPP event schedule."""
+    rng = np.random.default_rng(seed)
+    peak_ts = timestamps[
+        pd.Series(timestamps).apply(
+            lambda t: tariff.is_peak(t.hour, t.dayofweek)).values
+    ]
+    if len(peak_ts) == 0:
+        return set(), set()
+
+    ev_ints = event_mins // 5
+    buf_ints = buffer_mins // 5
+    total = ev_ints + buf_ints
+    n = min(events_per_year, len(peak_ts) // total)
+    blocks = np.array_split(np.arange(len(peak_ts)), n)
+    starts = [rng.choice(b) for b in blocks if len(b) >= total]
+
+    ts_lookup = {t: i for i, t in enumerate(timestamps)}
+    event_set, buffer_set = set(), set()
+
+    for idx in starts:
+        t = peak_ts[idx]
+        if t not in ts_lookup:
+            continue
+        main = ts_lookup[t]
+        for i in range(max(0, main - buf_ints), main):
+            buffer_set.add(timestamps[i])
+        for i in range(main, min(main + ev_ints, len(timestamps))):
+            event_set.add(timestamps[i])
+
+    return event_set, buffer_set
+
+
+# =====================================================================
+# SIMULATION ENGINE
+# =====================================================================
+
+def run_simulation(df, battery: BatteryConfig, tariff: TariffConfig,
+                   strategy_name: str = "PV Buffer",
+                   years: Optional[List[int]] = None,
+                   vpp_events_per_year: int = 30) -> Tuple[SimResult, SimSummary]:
+
+    strategy_name = STRATEGY_ALIAS.get(strategy_name, strategy_name)
+    strategy_func = STRATEGIES[strategy_name]
+
     data = df.copy()
     if years:
         data = data[data["year"].isin(years)].copy()
     data = data.sort_values("timestamp").reset_index(drop=True)
 
     n = len(data)
-    interval_hours = 0.5
+    # Auto-detect interval length from data
+    diffs = pd.to_datetime(data["timestamp"]).diff().dropna()
+    dt_minutes = max(5, int(round(diffs.median().total_seconds() / 60)))
+    dt = dt_minutes / 60.0
 
-    eta_charge = np.sqrt(battery.round_trip_efficiency)
-    eta_discharge = np.sqrt(battery.round_trip_efficiency)
+    eta = battery.one_way_efficiency
 
-    soc = np.zeros(n)
+    # Pre-build wholesale day plans if needed
+    is_wholesale = strategy_name == "Wholesale (Amber-style)"
+    charge_set: set = set()
+    discharge_set: set = set()
+    current_plan_date = None
+
+    # Pre-build VPP event schedule
+    is_vpp = strategy_name == "VPP"
+    vpp_event_ts: set = set()
+    vpp_buffer_ts: set = set()
+    if is_vpp:
+        all_ts = pd.DatetimeIndex(pd.to_datetime(data["timestamp"]))
+        vpp_event_ts, vpp_buffer_ts = _build_vpp_events(
+            all_ts, tariff, vpp_events_per_year)
+
+    # Spot price series (for wholesale)
+    has_spot = "spot_price_kwh" in data.columns
+    spot_series = (data.set_index("timestamp")["spot_price_kwh"]
+                   if has_spot else pd.Series(dtype=float))
+
+    # Allocate output arrays
+    soc_arr = np.zeros(n)
     batt_charge = np.zeros(n)
     batt_discharge = np.zeros(n)
+    charge_consumed = np.zeros(n)
+    discharge_delivered = np.zeros(n)
     grid_import = np.zeros(n)
     grid_export = np.zeros(n)
+    import_price_arr = np.zeros(n)
+    spot_arr = np.full(n, float("nan"))
+    vpp_ev_arr = np.zeros(n, dtype=bool)
 
     current_soc = np.clip(battery.initial_soc_kwh,
                           battery.min_soc_kwh, battery.max_soc_kwh)
 
-    pv = data["pv_kwh"].values / interval_hours
-    load = data["total_load_kwh"].values / interval_hours
-    hours = data["timestamp"].dt.hour.values
-
-    strategy_func = STRATEGIES[strategy_name]
+    pv_vals   = data["pv_kwh"].values
+    ev_vals   = data["ev_kwh"].values
+    nev_vals  = data["non_ev_load_kwh"].values
+    load_vals = data["load_total_kwh"].values
+    ts_vals   = pd.to_datetime(data["timestamp"]).values
+    hour_vals = data["timestamp"].dt.hour.values
+    dow_vals  = data["timestamp"].dt.dayofweek.values
+    ts_index  = pd.to_datetime(data["timestamp"])
 
     for i in range(n):
-        pv_kw = float(pv[i])
-        load_kw = float(load[i])
+        ts = pd.Timestamp(ts_vals[i])
+        pv   = float(pv_vals[i])
+        load = float(load_vals[i])
+        hour = int(hour_vals[i])
+        dow  = int(dow_vals[i])
 
-        power_kw = strategy_func(pv_kw, load_kw, current_soc, battery,
-                                 interval_hours, int(hours[i]), tou)
+        # Rebuild wholesale day plan at day boundary
+        if is_wholesale:
+            today = ts.date()
+            if today != current_plan_date:
+                current_plan_date = today
+                day_mask = (ts_index.dt.date == today).values
+                if has_spot:
+                    day_prices = spot_series.iloc[day_mask] if day_mask.any() else pd.Series(dtype=float)
+                    charge_set, discharge_set = _build_wholesale_day_plan(
+                        day_prices, battery, dt)
+                else:
+                    charge_set, discharge_set = set(), set()
 
-        if power_kw > 0:
-            charge_kwh = power_kw * interval_hours
-            soc_after = current_soc + charge_kwh * eta_charge
-            soc_after = min(soc_after, battery.max_soc_kwh)
-            actual_charge = (soc_after - current_soc) / eta_charge
-            batt_charge[i] = actual_charge
-            current_soc = soc_after
-        elif power_kw < 0:
-            discharge_kwh = abs(power_kw) * interval_hours
-            soc_after = current_soc - discharge_kwh / eta_discharge
-            soc_after = max(soc_after, battery.min_soc_kwh)
-            actual_discharge = (current_soc - soc_after) * eta_discharge
-            batt_discharge[i] = actual_discharge
-            current_soc = soc_after
+        imp_price = tariff.import_rate(hour, dow, "tou" if strategy_name in
+                                        ("ToU Optimised", "VPP") else "flat")
+        spot_val = spot_series.get(ts, float("nan")) if has_spot else float("nan")
+        eff_import = spot_val if is_wholesale and not np.isnan(spot_val) else imp_price
+        eff_export = spot_val if is_wholesale and not np.isnan(spot_val) else tariff.export_rate
 
-        soc[i] = current_soc
+        ctx = {
+            "pv": pv, "load": load, "soc": current_soc,
+            "cfg": battery, "dt": dt, "tariff": tariff,
+            "hour": hour, "dow": dow,
+            "spot": spot_val,
+            "plan_charge": ts in charge_set,
+            "plan_discharge": ts in discharge_set,
+            "vpp_event": ts in vpp_event_ts,
+            "vpp_buffer": ts in vpp_buffer_ts,
+        }
 
-        pv_kwh_i = pv_kw * interval_hours
-        load_kwh_i = load_kw * interval_hours
-        net_with_batt = pv_kwh_i - load_kwh_i - batt_charge[i] + batt_discharge[i]
-        if net_with_batt >= 0:
-            grid_export[i] = net_with_batt
+        desired_kw = strategy_func(ctx)
+
+        if desired_kw > 0:
+            desired_kw = min(desired_kw, battery.charge_rate_kw,
+                             max(0.0, battery.max_soc_kwh - current_soc) / dt)
+            desired_kw = max(desired_kw, 0.0)
+            bc = desired_kw * dt
+            cc = bc / eta
+            bd = 0.0
+            dd = 0.0
+        elif desired_kw < 0:
+            desired_kw = max(desired_kw, -battery.discharge_rate_kw,
+                             -max(0.0, current_soc - battery.min_soc_kwh) / dt)
+            desired_kw = min(desired_kw, 0.0)
+            bd = abs(desired_kw) * dt
+            dd = bd * eta
+            bc = 0.0
+            cc = 0.0
         else:
-            grid_import[i] = abs(net_with_batt)
+            bc = cc = bd = dd = 0.0
 
-    baseline_net = data["pv_kwh"].values - data["total_load_kwh"].values
+        batt_charge[i] = bc
+        batt_discharge[i] = bd
+        charge_consumed[i] = cc
+        discharge_delivered[i] = dd
+        current_soc = float(np.clip(current_soc + bc - bd,
+                                    battery.min_soc_kwh, battery.max_soc_kwh))
+        soc_arr[i] = current_soc
+
+        net_demand = load + cc - pv - dd
+        grid_import[i] = max(0.0, net_demand)
+        grid_export[i] = max(0.0, -net_demand)
+        import_price_arr[i] = eff_import
+        spot_arr[i] = spot_val
+        vpp_ev_arr[i] = ts in vpp_event_ts
+
+    # Baseline (no battery)
+    baseline_net = pv_vals - load_vals
     baseline_import = np.where(baseline_net < 0, np.abs(baseline_net), 0.0)
     baseline_export = np.where(baseline_net >= 0, baseline_net, 0.0)
 
     result = SimResult(
-        timestamps=data["timestamp"].values,
-        pv_kwh=data["pv_kwh"].values,
-        load_kwh=data["total_load_kwh"].values,
-        ev_kwh=data["ev_kwh"].values,
-        soc_kwh=soc,
+        timestamps=ts_vals,
+        pv_kwh=pv_vals,
+        non_ev_load_kwh=nev_vals,
+        ev_kwh=ev_vals,
+        load_kwh=load_vals,
+        soc_kwh=soc_arr,
         battery_charge_kwh=batt_charge,
         battery_discharge_kwh=batt_discharge,
+        charge_consumed_kwh=charge_consumed,
+        discharge_delivered_kwh=discharge_delivered,
         grid_import_kwh=grid_import,
         grid_export_kwh=grid_export,
         baseline_import_kwh=baseline_import,
         baseline_export_kwh=baseline_export,
+        import_price=import_price_arr,
+        spot_price=spot_arr,
+        vpp_event=vpp_ev_arr,
     )
 
+    # ── Summary / KPIs ──────────────────────────────────────────────
     n_years = max(1, len(set(years)) if years else data["year"].nunique())
-    total_pv = float(data["pv_kwh"].sum())
-    total_load = float(data["total_load_kwh"].sum())
+    n_days = max(1, (pd.Timestamp(ts_vals[-1]) - pd.Timestamp(ts_vals[0])).days)
+
+    total_pv   = float(pv_vals.sum())
+    total_load = float(load_vals.sum())
     bl_imp = float(baseline_import.sum())
     bl_exp = float(baseline_export.sum())
     bt_imp = float(grid_import.sum())
     bt_exp = float(grid_export.sum())
-    n_days = max(1, (data["timestamp"].max() - data["timestamp"].min()).days)
+    total_charge_kwh    = float(batt_charge.sum())
+    total_discharge_kwh = float(batt_discharge.sum())
+    total_throughput    = total_charge_kwh + total_discharge_kwh
 
-    baseline_cost = bl_imp * tariff.import_rate - bl_exp * tariff.export_rate + n_days * tariff.daily_supply
-    battery_cost = bt_imp * tariff.import_rate - bt_exp * tariff.export_rate + n_days * tariff.daily_supply
-    total_saving = baseline_cost - battery_cost
-    annual_saving = total_saving / n_years if n_years > 0 else 0.0
-    payback = battery.installed_cost_aud / annual_saving if annual_saving > 0 else float("inf")
+    # Effective import price: use spot array where available, else tariff
+    bl_imp_cost = bl_imp * tariff.flat_rate
+    bl_exp_rev  = bl_exp * tariff.export_rate
+    baseline_net_cost = bl_imp_cost - bl_exp_rev + n_days * tariff.daily_supply
 
-    total_throughput = float(batt_discharge.sum())
-    cycles = total_throughput / battery.usable_kwh if battery.usable_kwh > 0 else 0.0
+    bt_imp_cost = float((grid_import * import_price_arr).sum())
+    bt_exp_rev  = float((grid_export * (
+        spot_arr if is_wholesale else np.full(n, tariff.export_rate)
+    )).sum())
+    # Clamp NaN contributions
+    if np.isnan(bt_imp_cost): bt_imp_cost = float((grid_import * tariff.flat_rate).sum())
+    if np.isnan(bt_exp_rev):  bt_exp_rev  = float(grid_export.sum() * tariff.export_rate)
+
+    battery_net_cost = bt_imp_cost - bt_exp_rev + n_days * tariff.daily_supply
+
+    bill_savings = baseline_net_cost - battery_net_cost
+
+    # VPP revenue
+    VPP_PAYMENT = 0.50  # $/kWh dispatched in events
+    vpp_rev = float((discharge_delivered[vpp_ev_arr] * VPP_PAYMENT).sum()) if is_vpp else 0.0
+
+    # Degradation cost
+    degrad_cost = total_throughput * battery.degradation_cost_per_kwh
+
+    net_benefit = bill_savings + vpp_rev - degrad_cost
+    annual_benefit = net_benefit / n_years
+
+    # Grid-charged fraction (bus-side denominator)
+    pv_surplus = np.clip(pv_vals - nev_vals, 0.0, None)
+    grid_charge_kwh = np.clip(charge_consumed - pv_surplus, 0.0, None).sum()
+    total_charge_consumed = charge_consumed.sum()
+    grid_charge_pct = (min(grid_charge_kwh / total_charge_consumed, 1.0) * 100
+                       if total_charge_consumed > 0 else 0.0)
+
+    cycles = total_charge_kwh / battery.usable_kwh if battery.usable_kwh > 0 else 0.0
     self_suff = (1 - bt_imp / total_load) * 100 if total_load > 0 else 0.0
     self_cons = (1 - bt_exp / total_pv) * 100 if total_pv > 0 else 0.0
+    eff_val   = annual_benefit / (total_charge_kwh / n_years) if total_charge_kwh > 0 else 0.0
+    payback   = (battery.installed_cost_aud / annual_benefit
+                 if annual_benefit > 0 else float("inf"))
 
     batt_label = f"{battery.capacity_kwh:.0f} kWh"
     summary = SimSummary(
@@ -516,36 +807,41 @@ def run_simulation(df, battery, tariff, strategy_name="Self-consumption",
         baseline_export_kwh=bl_exp / n_years,
         battery_import_kwh=bt_imp / n_years,
         battery_export_kwh=bt_exp / n_years,
-        baseline_cost=baseline_cost / n_years,
-        battery_cost=battery_cost / n_years,
-        annual_saving=annual_saving,
+        baseline_net_cost=baseline_net_cost / n_years,
+        battery_net_cost=battery_net_cost / n_years,
+        bill_savings=bill_savings / n_years,
+        vpp_revenue=vpp_rev / n_years,
+        degradation_cost=degrad_cost / n_years,
+        net_annual_benefit=annual_benefit,
         simple_payback_years=payback,
         cycles=cycles / n_years,
         self_sufficiency_pct=self_suff,
         self_consumption_pct=self_cons,
+        grid_charge_pct=grid_charge_pct,
+        effective_value_per_kwh=eff_val,
     )
     return result, summary
 
 
 # =====================================================================
-# CASH-FLOW / NPV MODEL
+# CASH-FLOW MODEL
 # =====================================================================
 
-def build_cashflow(summary, fin):
+def build_cashflow(summary: SimSummary, fin: FinanceConfig) -> pd.DataFrame:
     rows = []
     cumulative = -summary.installed_cost
     disc_rate = fin.discount_rate_pct / 100.0
-    elec_esc = fin.electricity_escalation_pct / 100.0
-    degrade = fin.battery_degradation_pct_pa / 100.0
+    elec_esc  = fin.electricity_escalation_pct / 100.0
+    degrade   = fin.battery_degradation_pct_pa / 100.0
 
     for yr in range(0, fin.analysis_years + 1):
         if yr == 0:
             rows.append({
                 "Year": 0,
-                "Saving ($)": 0.0,
+                "Net Benefit ($)": 0.0,
                 "Degradation Factor": 1.0,
                 "Price Escalation": 1.0,
-                "Adjusted Saving ($)": 0.0,
+                "Adjusted Benefit ($)": 0.0,
                 "Residual ($)": 0.0,
                 "Cash Flow ($)": -summary.installed_cost,
                 "Cumulative ($)": cumulative,
@@ -554,30 +850,26 @@ def build_cashflow(summary, fin):
             })
             continue
 
-        degradation_factor = max(0.0, 1.0 - degrade * yr)
+        deg_factor  = max(0.0, 1.0 - degrade * yr)
         price_factor = (1.0 + elec_esc) ** yr
-        adjusted_saving = summary.annual_saving * degradation_factor * price_factor
-
-        residual = 0.0
-        if yr == fin.analysis_years:
-            residual = summary.installed_cost * (fin.residual_value_pct / 100.0)
-
-        cash_flow = adjusted_saving + residual
+        adj_benefit  = summary.net_annual_benefit * deg_factor * price_factor
+        residual = (summary.installed_cost * fin.residual_value_pct / 100.0
+                    if yr == fin.analysis_years else 0.0)
+        cash_flow = adj_benefit + residual
         cumulative += cash_flow
-        discount_factor = 1.0 / ((1.0 + disc_rate) ** yr)
-        discounted = cash_flow * discount_factor
+        disc_factor = 1.0 / ((1.0 + disc_rate) ** yr)
 
         rows.append({
             "Year": yr,
-            "Saving ($)": summary.annual_saving,
-            "Degradation Factor": degradation_factor,
+            "Net Benefit ($)": summary.net_annual_benefit,
+            "Degradation Factor": deg_factor,
             "Price Escalation": price_factor,
-            "Adjusted Saving ($)": adjusted_saving,
+            "Adjusted Benefit ($)": adj_benefit,
             "Residual ($)": residual,
             "Cash Flow ($)": cash_flow,
             "Cumulative ($)": cumulative,
-            "Discount Factor": discount_factor,
-            "Discounted CF ($)": discounted,
+            "Discount Factor": disc_factor,
+            "Discounted CF ($)": cash_flow * disc_factor,
         })
 
     cf = pd.DataFrame(rows)
@@ -590,7 +882,7 @@ def compute_irr(cashflows, max_iter=200, tol=1e-6):
         return None
     r = 0.10
     for _ in range(max_iter):
-        npv = sum(c / (1 + r) ** t for t, c in enumerate(cashflows))
+        npv  = sum(c / (1 + r) ** t for t, c in enumerate(cashflows))
         dnpv = sum(-t * c / (1 + r) ** (t + 1) for t, c in enumerate(cashflows))
         if abs(dnpv) < 1e-12:
             return None
@@ -605,106 +897,104 @@ def compute_irr(cashflows, max_iter=200, tol=1e-6):
 # PLOTLY CHART BUILDERS
 # =====================================================================
 
-def plot_energy_profile(result, start_date, end_date):
+def plot_energy_profile(result: SimResult, start_date, end_date):
     ts = pd.to_datetime(result.timestamps)
-    mask = (ts >= pd.Timestamp(start_date)) & (ts <= pd.Timestamp(end_date) + pd.Timedelta(days=1))
+    mask = ((ts >= pd.Timestamp(start_date)) &
+            (ts <= pd.Timestamp(end_date) + pd.Timedelta(days=1)))
 
     fig = make_subplots(
         rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.06,
-        subplot_titles=("Energy Flows (kWh per interval)", "Grid Import / Export",
-                        "Battery State of Charge"),
+        subplot_titles=("Energy Flows (kWh per interval)",
+                        "Grid Import / Export", "Battery State of Charge"),
         row_heights=[0.4, 0.3, 0.3],
     )
-
     fig.add_trace(go.Scatter(
         x=ts[mask], y=result.load_kwh[mask], name="Total Load",
         line=dict(color=COLOURS["load"], width=1), fill="tozeroy",
-        fillcolor="rgba(59,130,246,0.15)",
-    ), row=1, col=1)
+        fillcolor="rgba(59,130,246,0.15)"), row=1, col=1)
     fig.add_trace(go.Scatter(
         x=ts[mask], y=result.pv_kwh[mask], name="PV Generation",
-        line=dict(color=COLOURS["solar"], width=1.5),
-    ), row=1, col=1)
+        line=dict(color=COLOURS["solar"], width=1.5)), row=1, col=1)
     if result.ev_kwh[mask].sum() > 0:
         fig.add_trace(go.Scatter(
             x=ts[mask], y=result.ev_kwh[mask], name="EV Charging",
-            line=dict(color=COLOURS["ev"], width=1, dash="dot"),
-        ), row=1, col=1)
+            line=dict(color=COLOURS["ev"], width=1, dash="dot")), row=1, col=1)
 
     fig.add_trace(go.Scatter(
         x=ts[mask], y=result.grid_import_kwh[mask], name="Grid Import (w/ battery)",
         line=dict(color=COLOURS["import"], width=1), fill="tozeroy",
-        fillcolor="rgba(239,68,68,0.12)",
-    ), row=2, col=1)
+        fillcolor="rgba(239,68,68,0.12)"), row=2, col=1)
     fig.add_trace(go.Scatter(
         x=ts[mask], y=-result.grid_export_kwh[mask], name="Grid Export (w/ battery)",
         line=dict(color=COLOURS["export"], width=1), fill="tozeroy",
-        fillcolor="rgba(16,185,129,0.12)",
-    ), row=2, col=1)
+        fillcolor="rgba(16,185,129,0.12)"), row=2, col=1)
     fig.add_trace(go.Scatter(
         x=ts[mask], y=result.baseline_import_kwh[mask], name="Baseline Import",
-        line=dict(color=COLOURS["baseline"], width=1, dash="dash"),
-    ), row=2, col=1)
+        line=dict(color=COLOURS["baseline"], width=1, dash="dash")), row=2, col=1)
+
+    # VPP event shading
+    if result.vpp_event[mask].any():
+        vpp_ts = ts[mask][result.vpp_event[mask]]
+        fig.add_trace(go.Scatter(
+            x=vpp_ts, y=np.zeros(len(vpp_ts)), name="VPP Event",
+            mode="markers", marker=dict(color="orange", size=6, symbol="triangle-up"),
+        ), row=2, col=1)
 
     fig.add_trace(go.Scatter(
         x=ts[mask], y=result.soc_kwh[mask], name="Battery SoC",
         line=dict(color=COLOURS["soc"], width=2), fill="tozeroy",
-        fillcolor="rgba(99,102,241,0.18)",
-    ), row=3, col=1)
+        fillcolor="rgba(99,102,241,0.18)"), row=3, col=1)
 
-    fig.update_layout(
-        height=750, template="plotly_white", legend=dict(orientation="h", y=-0.08),
-        margin=dict(t=40, b=60),
-    )
-    fig.update_yaxes(title_text="kWh", row=1, col=1)
-    fig.update_yaxes(title_text="kWh", row=2, col=1)
-    fig.update_yaxes(title_text="kWh", row=3, col=1)
+    fig.update_layout(height=750, template="plotly_white",
+                      legend=dict(orientation="h", y=-0.08),
+                      margin=dict(t=40, b=60))
+    for row in (1, 2, 3):
+        fig.update_yaxes(title_text="kWh", row=row, col=1)
     return fig
 
 
-def plot_daily_summary(result):
+def plot_daily_summary(result: SimResult):
     ts = pd.Series(pd.to_datetime(result.timestamps))
     daily = pd.DataFrame({
-        "date": ts.dt.date,
-        "pv": result.pv_kwh,
-        "load": result.load_kwh,
-        "import": result.grid_import_kwh,
-        "export": result.grid_export_kwh,
+        "date":      ts.dt.date,
+        "pv":        result.pv_kwh,
+        "load":      result.load_kwh,
+        "import":    result.grid_import_kwh,
+        "export":    result.grid_export_kwh,
         "bl_import": result.baseline_import_kwh,
     }).groupby("date").sum().reset_index()
 
     fig = go.Figure()
-    fig.add_trace(go.Bar(x=daily["date"], y=daily["pv"], name="PV Generation",
-                         marker_color=COLOURS["solar"], opacity=0.8))
-    fig.add_trace(go.Bar(x=daily["date"], y=daily["load"], name="Load",
-                         marker_color=COLOURS["load"], opacity=0.8))
+    fig.add_trace(go.Bar(x=daily["date"], y=daily["pv"],
+                         name="PV Generation", marker_color=COLOURS["solar"], opacity=0.8))
+    fig.add_trace(go.Bar(x=daily["date"], y=daily["load"],
+                         name="Load", marker_color=COLOURS["load"], opacity=0.8))
     fig.add_trace(go.Scatter(x=daily["date"], y=daily["import"],
                              name="Grid Import (w/ battery)",
                              line=dict(color=COLOURS["import"], width=2)))
     fig.add_trace(go.Scatter(x=daily["date"], y=daily["bl_import"],
                              name="Baseline Import",
                              line=dict(color=COLOURS["baseline"], width=2, dash="dash")))
-
-    fig.update_layout(
-        barmode="group", height=400, template="plotly_white",
-        title="Daily Energy Totals", yaxis_title="kWh",
-        legend=dict(orientation="h", y=-0.15),
-    )
+    fig.update_layout(barmode="group", height=400, template="plotly_white",
+                      title="Daily Energy Totals", yaxis_title="kWh",
+                      legend=dict(orientation="h", y=-0.15))
     return fig
 
 
-def plot_monthly_savings(result, tariff):
+def plot_monthly_savings(result: SimResult, tariff: TariffConfig):
     ts = pd.Series(pd.to_datetime(result.timestamps))
     monthly = pd.DataFrame({
-        "month": ts.dt.to_period("M").astype(str),
+        "month":     ts.dt.to_period("M").astype(str),
         "bl_import": result.baseline_import_kwh,
         "bl_export": result.baseline_export_kwh,
         "bt_import": result.grid_import_kwh,
         "bt_export": result.grid_export_kwh,
     }).groupby("month").sum().reset_index()
 
-    monthly["baseline_cost"] = monthly["bl_import"] * tariff.import_rate - monthly["bl_export"] * tariff.export_rate
-    monthly["battery_cost"] = monthly["bt_import"] * tariff.import_rate - monthly["bt_export"] * tariff.export_rate
+    monthly["baseline_cost"] = (monthly["bl_import"] * tariff.flat_rate
+                                - monthly["bl_export"] * tariff.export_rate)
+    monthly["battery_cost"]  = (monthly["bt_import"] * tariff.flat_rate
+                                - monthly["bt_export"] * tariff.export_rate)
     monthly["saving"] = monthly["baseline_cost"] - monthly["battery_cost"]
 
     fig = go.Figure()
@@ -715,189 +1005,324 @@ def plot_monthly_savings(result, tariff):
     fig.add_trace(go.Scatter(x=monthly["month"], y=monthly["saving"],
                              name="Monthly Saving",
                              line=dict(color=COLOURS["saving"], width=3), yaxis="y2"))
-
     fig.update_layout(
         barmode="group", height=400, template="plotly_white",
-        title="Monthly Electricity Cost & Savings",
-        yaxis_title="Cost ($)",
+        title="Monthly Electricity Cost & Savings", yaxis_title="Cost ($)",
         yaxis2=dict(title="Saving ($)", overlaying="y", side="right"),
-        legend=dict(orientation="h", y=-0.2),
-    )
+        legend=dict(orientation="h", y=-0.2))
     return fig
 
 
-def plot_cashflow(cf):
-    fig = make_subplots(
-        rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.12,
-        subplot_titles=("Annual Cash Flow", "Cumulative Position"),
-        row_heights=[0.45, 0.55],
-    )
-
+def plot_cashflow(cf: pd.DataFrame):
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.12,
+                        subplot_titles=("Annual Cash Flow", "Cumulative Position"),
+                        row_heights=[0.45, 0.55])
     fig.add_trace(go.Bar(
         x=cf["Year"], y=cf["Cash Flow ($)"], name="Nominal Cash Flow",
         marker_color=[COLOURS["import"] if v < 0 else COLOURS["saving"]
                       for v in cf["Cash Flow ($)"]],
-        showlegend=True,
     ), row=1, col=1)
-
     fig.add_trace(go.Scatter(
         x=cf["Year"], y=cf["Cumulative ($)"], name="Cumulative (nominal)",
-        line=dict(color=COLOURS["saving"], width=3),
-    ), row=2, col=1)
+        line=dict(color=COLOURS["saving"], width=3)), row=2, col=1)
     fig.add_trace(go.Scatter(
         x=cf["Year"], y=cf["Cumulative Discounted ($)"],
         name="Cumulative (discounted)",
-        line=dict(color=COLOURS["npv"], width=3, dash="dash"),
-    ), row=2, col=1)
-
+        line=dict(color=COLOURS["npv"], width=3, dash="dash")), row=2, col=1)
     fig.add_hline(y=0, line_dash="dot", line_color="grey", row=2, col=1)
-
-    fig.update_layout(
-        height=550, template="plotly_white",
-        legend=dict(orientation="h", y=-0.1),
-        margin=dict(t=40, b=60),
-    )
+    fig.update_layout(height=550, template="plotly_white",
+                      legend=dict(orientation="h", y=-0.1),
+                      margin=dict(t=40, b=60))
     fig.update_yaxes(title_text="$", row=1, col=1)
     fig.update_yaxes(title_text="$", row=2, col=1)
     fig.update_xaxes(title_text="Year", row=2, col=1)
     return fig
 
 
-def plot_scenario_comparison(summaries):
+def plot_scenario_comparison(summaries: List[SimSummary]):
     labels = [s.label for s in summaries]
     fig = make_subplots(
-        rows=2, cols=2, subplot_titles=(
-            "Annual Saving ($)", "Simple Payback (years)",
-            "Self-Sufficiency (%)", "Battery Cycles / year"
-        ),
+        rows=2, cols=2,
+        subplot_titles=("Net Annual Benefit ($)", "Simple Payback (years)",
+                        "Self-Sufficiency (%)", "Battery Cycles / year"),
         vertical_spacing=0.18, horizontal_spacing=0.12,
     )
-    fig.add_trace(go.Bar(x=labels, y=[s.annual_saving for s in summaries],
+    fig.add_trace(go.Bar(x=labels, y=[s.net_annual_benefit for s in summaries],
                          marker_color=COLOURS["saving"], showlegend=False), row=1, col=1)
     fig.add_trace(go.Bar(x=labels, y=[min(s.simple_payback_years, 50) for s in summaries],
                          marker_color=COLOURS["import"], showlegend=False), row=1, col=2)
     fig.add_trace(go.Bar(x=labels, y=[s.self_sufficiency_pct for s in summaries],
-                         marker_color=COLOURS["battery"], showlegend=False), row=2, col=1)
+                         marker_color=COLOURS["solar"], showlegend=False), row=2, col=1)
     fig.add_trace(go.Bar(x=labels, y=[s.cycles for s in summaries],
                          marker_color=COLOURS["soc"], showlegend=False), row=2, col=2)
-
-    fig.update_layout(height=550, template="plotly_white", margin=dict(t=40))
+    fig.update_layout(height=500, template="plotly_white", margin=dict(t=50))
     return fig
 
 
 # =====================================================================
-# STREAMLIT UI
+# FORMATTING HELPERS
 # =====================================================================
 
-def _fmt_currency(val):
-    return f"${val:,.2f}"
+def _fmt_currency(v): return f"${v:,.2f}"
+def _fmt_years(v): return f"{v:.1f} yrs" if v < 50 else ">50 yrs"
 
-def _fmt_years(val):
-    return "99+ yrs" if val >= 99 else f"{val:.1f} yrs"
 
+# =====================================================================
+# MAIN APP
+# =====================================================================
 
 def main():
-    st.title("\U0001F50B Battery Storage Simulator")
-    st.caption("Deterministic interval simulation using real household solar, grid & EV data")
+    st.title("🔋 Battery Storage Simulator")
+    st.caption("Deterministic 5-minute interval simulation · Five operational paradigms")
 
-    # -- Sidebar ---------------------------------------------------
     with st.sidebar:
 
-        # --- Data files ---
-        with st.expander("\U0001F4C2 Data Files", expanded=False):
-            data_dir = st.text_input("Data directory", value=_DEFAULT_DATA_DIR,
-                                     help="Base folder containing CSVs")
-            solar_file = st.text_input("Solar CSV filename", value="Solar_data.csv")
+        # ── Data source ───────────────────────────────────────────
+        st.header("📂 Data Source")
+        data_source = st.radio(
+            "Load from",
+            ["Processed Parquet files", "Raw CSVs (slow)"],
+            help="Parquet files are pre-processed by the pipeline scripts and load instantly.",
+        )
+
+        data_dir = st.text_input(
+            "Data directory", value=_DEFAULT_DATA_DIR,
+            help="Folder containing data files")
+
+        if data_source == "Processed Parquet files":
+            parquet_options = {
+                "Typical year (forward simulation)": "typical_year_5min.parquet",
+                "Interval truth (2024 actuals)":     "interval_truth_5min.parquet",
+            }
+            parquet_choice = st.selectbox("Dataset", list(parquet_options.keys()))
+            parquet_file = st.text_input(
+                "Parquet filename", value=parquet_options[parquet_choice])
+            parquet_path = os.path.join(data_dir, parquet_file)
+        else:
+            solar_file      = st.text_input("Solar CSV", value="Solar_data.csv")
             jemena_imp_file = st.text_input("Jemena Import CSV", value="Jemena_import.csv")
             jemena_exp_file = st.text_input("Jemena Export CSV", value="Jemena_export.csv")
-            ev_file = st.text_input("EV Transactions CSV",
-                                    value="EV_charger_transactions.csv")
-            hist_file = st.text_input("Historical Results CSV",
-                                      value="historical_simulation_results.csv")
+            ev_file         = st.text_input("EV CSV", value="EV_charger_transactions.csv")
 
-        solar_csv = os.path.join(data_dir, solar_file)
-        jemena_imp_csv = os.path.join(data_dir, jemena_imp_file)
-        jemena_exp_csv = os.path.join(data_dir, jemena_exp_file)
-        ev_csv = os.path.join(data_dir, ev_file)
-        hist_csv = os.path.join(data_dir, hist_file)
+        hist_file = st.text_input("Historical Results CSV",
+                                  value="historical_simulation_results.csv")
 
-        # --- Battery ---
-        st.header("\u2699\uFE0F Battery")
-        capacity = st.slider("Capacity (kWh)", 3.0, 30.0, 10.0, 0.5)
-        charge_rate = st.slider("Max Charge Rate (kW)", 1.0, 15.0, 5.0, 0.5)
-        discharge_rate = st.slider("Max Discharge Rate (kW)", 1.0, 15.0, 5.0, 0.5)
-        min_soc = st.slider("Min SoC (%)", 0, 30, 10, 5)
-        max_soc = st.slider("Max SoC (%)", 70, 100, 100, 5)
-        initial_soc = st.slider("Initial SoC (%)", 0, 100, min_soc, 5,
-                                help="SoC at simulation start")
-        efficiency = st.slider("Round-trip Efficiency (%)", 70, 98, 90, 1) / 100.0
+        # ── Battery ───────────────────────────────────────────────
+        st.header("⚙️ Battery")
+        capacity       = st.slider("Capacity (kWh)", 3.0, 30.0, 10.0, 0.5)
+        charge_rate    = st.slider("Max Charge Rate (kW)", 1.0, 15.0,
+                                   round(capacity / 2, 1), 0.5)
+        discharge_rate = st.slider("Max Discharge Rate (kW)", 1.0, 15.0,
+                                   round(capacity / 2, 1), 0.5)
+        min_soc        = st.slider("Min SoC (%)", 0, 30, 10, 5)
+        max_soc        = st.slider("Max SoC (%)", 70, 100, 100, 5)
+        initial_soc    = st.slider("Initial SoC (%)", 0, 100, min_soc, 5)
+        efficiency     = st.slider("Round-trip Efficiency (%)", 70, 98, 90, 1) / 100.0
+        degrad_cost    = st.number_input(
+            "Degradation cost ($/kWh throughput)", 0.00, 0.30,
+            DEFAULT_DEGRAD_COST, 0.01, format="%.2f",
+            help="Amortised cost of capacity fade per kWh cycled.")
 
-        # --- Tariff / Costs ---
-        st.header("\U0001F4B0 Tariff & Costs")
+        # ── Tariff & Costs ────────────────────────────────────────
+        st.header("💰 Tariff & Costs")
         installed_cost = st.number_input("Installed Cost ($)", 2000, 50000, 10000, 500)
-        import_rate = st.number_input("Import Rate ($/kWh)", 0.10, 0.60,
-                                      DEFAULT_IMPORT_RATE, 0.01, format="%.2f")
+        flat_rate   = st.number_input("Flat Import Rate ($/kWh)", 0.10, 0.60,
+                                      DEFAULT_FLAT_RATE, 0.01, format="%.2f")
         export_rate = st.number_input("Feed-in Tariff ($/kWh)", 0.00, 0.20,
                                       DEFAULT_EXPORT_RATE, 0.01, format="%.2f")
         daily_supply = st.number_input("Daily Supply Charge ($/day)", 0.00, 3.00,
                                        DEFAULT_DAILY_SUPPLY, 0.05, format="%.2f")
+        with st.expander("⏰ ToU / Peak Settings", expanded=False):
+            st.caption("Used by ToU Optimised, VPP, and Wholesale strategies.")
+            peak_rate    = st.number_input("Peak Rate ($/kWh)", 0.10, 1.00,
+                                           DEFAULT_PEAK_RATE, 0.01, format="%.2f")
+            offpeak_rate = st.number_input("Off-peak Rate ($/kWh)", 0.05, 0.50,
+                                           DEFAULT_OFFPEAK_RATE, 0.01, format="%.2f")
+            peak_start   = st.number_input("Peak start (hour, 24h)", 0, 23, 15)
+            peak_end     = st.number_input("Peak end (hour, 24h)", 1, 24, 21)
 
-        # --- Strategy & TOU windows ---
-        st.header("\U0001F4CB Strategy")
-        strategy = st.selectbox("Strategy", list(STRATEGIES.keys()))
+        # ── Strategy ──────────────────────────────────────────────
+        st.header("📋 Strategy")
+        strategy = st.selectbox(
+            "Strategy", list(STRATEGIES.keys()),
+            help=(
+                "Passive: factory firmware rules — baseline.\n"
+                "PV Buffer: maximise solar self-consumption.\n"
+                "ToU Optimised: minimise bill using tariff schedule.\n"
+                "Wholesale: arbitrage against 5-min spot prices.\n"
+                "VPP: ToU base + external dispatch events."
+            )
+        )
 
-        with st.expander("\u23F0 TOU / Arbitrage Windows", expanded=False):
-            st.caption("Hours use 24h format. Only affects Spot arbitrage and TOU strategies.")
-            off_peak_start = st.number_input("Off-peak charge start (hour)", 0, 23, 0)
-            off_peak_end = st.number_input("Off-peak charge end (hour)", 1, 24, 6)
-            peak_start = st.number_input("Peak discharge start (hour)", 0, 23, 15)
-            peak_end = st.number_input("Peak discharge end (hour)", 1, 24, 21)
+        with st.expander("🏭 VPP Settings", expanded=False):
+            st.caption("Only affects the VPP strategy.")
+            vpp_events = st.slider("Events per year", 0, 60, 30, 5)
 
-        # --- Finance ---
-        st.header("\U0001F4C8 Finance")
+        # ── EV Load ───────────────────────────────────────────────
+        st.header("🚗 EV Load")
+        ev_enabled = st.checkbox(
+            "Add synthetic EV load",
+            value=False,
+            help=(
+                "Overlay a synthetic electric vehicle charging profile on top of "
+                "the household load in the dataset. Use this when your data does "
+                "not already contain EV charging, or to model a new EV addition."
+            ),
+        )
+        if ev_enabled:
+            ev_daily_kwh = st.slider(
+                "Daily charge requirement (kWh/day)", 2.0, 30.0, 8.0, 0.5,
+                help=(
+                    "Energy needed per day. Typical Australian EV: ~40–50 km/day "
+                    "at ~16 kWh/100 km ≈ 7–8 kWh/day. Long-range or high-km "
+                    "drivers may need 12–20 kWh/day."
+                ),
+            )
+            ev_charge_rate_kw = st.slider(
+                "Max charge rate (kW)", 1.4, 22.0, 7.2, 0.2,
+                help=(
+                    "Home charger power limit. "
+                    "1.4 kW = 10A slow; 7.2 kW = 32A single-phase (most common); "
+                    "22 kW = 32A three-phase."
+                ),
+            )
+            ev_window = st.selectbox(
+                "Charging window",
+                [
+                    "Overnight (10 pm – 6 am)",
+                    "Solar hours (9 am – 4 pm)",
+                    "Off-peak shoulders (10 pm – 7 am + 10 am – 3 pm)",
+                    "Unrestricted (cheapest hours)",
+                ],
+                help=(
+                    "When the EV is allowed to charge. "
+                    "'Overnight' suits flat-rate or ToU tariffs. "
+                    "'Solar hours' maximises self-consumption with PV Buffer strategy. "
+                    "'Unrestricted' lets the Wholesale strategy schedule freely."
+                ),
+            )
+        else:
+            ev_daily_kwh = 0.0
+            ev_charge_rate_kw = 7.2
+            ev_window = "Overnight (10 pm – 6 am)"
+
+        # ── Finance ───────────────────────────────────────────────
+        st.header("📈 Finance")
         with st.expander("Cash-flow assumptions", expanded=False):
-            analysis_years = st.slider("Analysis period (years)", 5, 30, 15, 1)
-            discount_rate = st.number_input("Discount rate (%)", 0.0, 15.0, 5.0, 0.5,
-                                            format="%.1f")
+            analysis_years  = st.slider("Analysis period (years)", 5, 30, 15, 1)
+            discount_rate   = st.number_input("Discount rate (%)", 0.0, 15.0, 5.0, 0.5,
+                                              format="%.1f")
             elec_escalation = st.number_input("Electricity escalation (%/yr)", 0.0, 10.0,
                                               3.0, 0.5, format="%.1f")
-            degradation = st.number_input("Battery degradation (%/yr)", 0.0, 5.0, 2.0,
-                                          0.5, format="%.1f")
-            residual_pct = st.number_input("Residual value (% of cost)", 0.0, 50.0, 0.0,
-                                           5.0, format="%.0f")
+            degradation_pa  = st.number_input("Battery degradation (%/yr)", 0.0, 5.0, 2.0,
+                                              0.5, format="%.1f")
+            residual_pct    = st.number_input("Residual value (% of cost)", 0.0, 50.0, 0.0,
+                                              5.0, format="%.0f")
 
-        # --- Period ---
-        st.header("\U0001F4C5 Period")
+        st.header("📅 Period")
 
-    # -- Validate files --------------------------------------------
-    missing = []
-    for label, path in [("Solar", solar_csv), ("Jemena Import", jemena_imp_csv),
-                        ("Jemena Export", jemena_exp_csv)]:
-        if not os.path.exists(path):
-            missing.append(f"{label}: `{path}`")
-    if missing:
-        st.error("**Required data files not found.** Update paths in the "
-                 "'Data Files' section of the sidebar.\n\n"
-                 + "\n".join(f"- {m}" for m in missing))
-        st.stop()
+    # ── Load data ─────────────────────────────────────────────────────
+    if data_source == "Processed Parquet files":
+        if not os.path.exists(parquet_path):
+            st.error(f"**Parquet file not found:** `{parquet_path}`\n\n"
+                     "Run the pipeline scripts to generate it:\n"
+                     "```\npython scripts\\build_typical_year.py ...\n```")
+            st.stop()
 
-    # -- Load data -------------------------------------------------
-    @st.cache_data(show_spinner="Loading and merging data\u2026")
-    def _load(s, ji, je, ev):
-        return load_canonical_dataset(s, ji, je, ev)
+        @st.cache_data(show_spinner="Loading parquet…")
+        def _load_parquet(p):
+            return load_from_parquet(p)
+        df = _load_parquet(parquet_path)
 
-    df = _load(solar_csv, jemena_imp_csv, jemena_exp_csv, ev_csv)
+    else:
+        solar_csv      = os.path.join(data_dir, solar_file)
+        jemena_imp_csv = os.path.join(data_dir, jemena_imp_file)
+        jemena_exp_csv = os.path.join(data_dir, jemena_exp_file)
+        ev_csv         = os.path.join(data_dir, ev_file)
+
+        missing = [(lbl, p) for lbl, p in [
+            ("Solar", solar_csv), ("Jemena Import", jemena_imp_csv),
+            ("Jemena Export", jemena_exp_csv),
+        ] if not os.path.exists(p)]
+        if missing:
+            st.error("**Required CSV files not found:**\n" +
+                     "\n".join(f"- {lbl}: `{p}`" for lbl, p in missing))
+            st.stop()
+
+        @st.cache_data(show_spinner="Loading and merging CSVs…")
+        def _load_csvs(s, ji, je, ev):
+            return load_from_csvs(s, ji, je, ev)
+        df = _load_csvs(solar_csv, jemena_imp_csv, jemena_exp_csv, ev_csv)
+
+    hist_csv = os.path.join(data_dir, hist_file)
     available_years = sorted(df["year"].unique())
 
     with st.sidebar:
-        selected_years = st.multiselect("Years to simulate", available_years,
-                                        default=available_years)
+        # Default to 2021-2023 if those years are present; otherwise all years
+        _default_years = [y for y in available_years if 2021 <= y <= 2023] or available_years
+        selected_years = st.multiselect(
+            "Years to simulate",
+            available_years,
+            default=_default_years,
+            help=(
+                "Select which calendar years to include in the simulation. "
+                "Results are averaged across all selected years. "
+                "Default is 2021–2023 (if available)."
+            ),
+        )
 
     if not selected_years:
         st.warning("Select at least one year to simulate.")
         st.stop()
 
-    # -- Build configs ---------------------------------------------
+    # ── Inject synthetic EV load ──────────────────────────────────────
+    if ev_enabled and ev_daily_kwh > 0:
+        df = df.copy()
+
+        # Determine allowed charging hours for the selected window
+        _ev_window_hours = {
+            "Overnight (10 pm – 6 am)":                      set(range(22, 24)) | set(range(0, 6)),
+            "Solar hours (9 am – 4 pm)":                     set(range(9, 16)),
+            "Off-peak shoulders (10 pm – 7 am + 10 am – 3 pm)": set(range(22, 24)) | set(range(0, 7)) | set(range(10, 15)),
+            "Unrestricted (cheapest hours)":                  set(range(0, 24)),
+        }
+        allowed_hours = _ev_window_hours.get(ev_window, set(range(0, 24)))
+
+        dt_hours = 1 / 12  # 5-minute intervals
+        ev_max_kwh_per_interval = ev_charge_rate_kw * dt_hours
+
+        # For each calendar day: distribute ev_daily_kwh evenly across
+        # allowed intervals up to the per-interval power cap.
+        ts_col = pd.to_datetime(df["timestamp"])
+        df["_date"] = ts_col.dt.date
+        df["_hour"] = ts_col.dt.hour
+        df["_in_window"] = df["_hour"].isin(allowed_hours)
+
+        synth_ev = np.zeros(len(df))
+
+        for date_val, day_idx in df.groupby("_date").groups.items():
+            day_mask = df.index.isin(day_idx)
+            window_mask = day_mask & df["_in_window"]
+            n_window = int(window_mask.sum())
+            if n_window == 0:
+                continue
+            # Fill cheapest intervals first up to cap; simple even-fill here
+            # (the strategy layer re-optimises within the window anyway)
+            remaining = ev_daily_kwh
+            per_interval = min(ev_max_kwh_per_interval, remaining / n_window)
+            window_positions = df.index[window_mask].tolist()
+            for pos in window_positions:
+                if remaining <= 1e-6:
+                    break
+                alloc = min(per_interval, remaining, ev_max_kwh_per_interval)
+                synth_ev[df.index.get_loc(pos)] = alloc
+                remaining -= alloc
+
+        df["ev_kwh"] = df["ev_kwh"].fillna(0.0) + synth_ev
+        df["load_total_kwh"] = df["non_ev_load_kwh"] + df["ev_kwh"]
+        df = df.drop(columns=["_date", "_hour", "_in_window"])
+
+    # ── Build configs ────────────────────────────────────────────────
     battery_cfg = BatteryConfig(
         capacity_kwh=capacity,
         min_soc_pct=float(min_soc),
@@ -907,44 +1332,44 @@ def main():
         discharge_rate_kw=discharge_rate,
         round_trip_efficiency=efficiency,
         installed_cost_aud=float(installed_cost),
+        degradation_cost_per_kwh=degrad_cost,
     )
     tariff_cfg = TariffConfig(
-        import_rate=import_rate,
+        flat_rate=flat_rate,
+        peak_rate=peak_rate,
+        offpeak_rate=offpeak_rate,
         export_rate=export_rate,
         daily_supply=daily_supply,
-    )
-    tou_cfg = TOUWindows(
-        off_peak_start=int(off_peak_start),
-        off_peak_end=int(off_peak_end),
-        peak_start=int(peak_start),
-        peak_end=int(peak_end),
+        peak_start_hour=int(peak_start),
+        peak_end_hour=int(peak_end),
     )
     fin_cfg = FinanceConfig(
         analysis_years=analysis_years,
         discount_rate_pct=discount_rate,
         electricity_escalation_pct=elec_escalation,
-        battery_degradation_pct_pa=degradation,
+        battery_degradation_pct_pa=degradation_pa,
         residual_value_pct=residual_pct,
     )
 
-    # -- Run Simulation --------------------------------------------
-    result, summary = run_simulation(df, battery_cfg, tariff_cfg, strategy,
-                                     selected_years, tou_cfg)
+    # ── Run simulation ───────────────────────────────────────────────
+    result, summary = run_simulation(
+        df, battery_cfg, tariff_cfg, strategy,
+        selected_years, vpp_events_per_year=vpp_events)
 
-    # -- Tabs ------------------------------------------------------
+    # ── Tabs ─────────────────────────────────────────────────────────
     tab_summary, tab_charts, tab_daily, tab_finance, tab_compare, tab_data = st.tabs([
-        "\U0001F4CA Summary", "\U0001F4C8 Time Series", "\U0001F4C5 Daily / Monthly",
-        "\U0001F4B5 Finance & Cash Flow", "\u2696\uFE0F Scenario Comparison",
-        "\U0001F5C3\uFE0F Raw Data",
+        "📊 Summary", "📈 Time Series", "📅 Daily / Monthly",
+        "💵 Finance & Cash Flow", "⚖️ Scenario Comparison", "🗃️ Raw Data",
     ])
 
-    # -- TAB: Summary ----------------------------------------------
+    # ── TAB: Summary ─────────────────────────────────────────────────
     with tab_summary:
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Annual Saving", _fmt_currency(summary.annual_saving))
+        c1, c2, c3, c4, c5 = st.columns(5)
+        c1.metric("Net Annual Benefit", _fmt_currency(summary.net_annual_benefit))
         c2.metric("Simple Payback", _fmt_years(summary.simple_payback_years))
         c3.metric("Self-Sufficiency", f"{summary.self_sufficiency_pct:.1f}%")
-        c4.metric("Cycles / Year", f"{summary.cycles:.0f}")
+        c4.metric("Self-Consumption", f"{summary.self_consumption_pct:.1f}%")
+        c5.metric("Cycles / Year", f"{summary.cycles:.0f}")
 
         st.divider()
         col_l, col_r = st.columns(2)
@@ -954,29 +1379,42 @@ def main():
             energy_data = {
                 "Metric": ["PV Generation", "Total Load", "Baseline Import",
                            "Battery Import", "Baseline Export", "Battery Export"],
-                "kWh": [summary.total_pv_kwh, summary.total_load_kwh,
-                        summary.baseline_import_kwh, summary.battery_import_kwh,
-                        summary.baseline_export_kwh, summary.battery_export_kwh],
+                "kWh/yr": [summary.total_pv_kwh, summary.total_load_kwh,
+                           summary.baseline_import_kwh, summary.battery_import_kwh,
+                           summary.baseline_export_kwh, summary.battery_export_kwh],
             }
-            st.dataframe(pd.DataFrame(energy_data).style.format({"kWh": "{:,.1f}"}),
+            st.dataframe(pd.DataFrame(energy_data).style.format({"kWh/yr": "{:,.1f}"}),
                          use_container_width=True, hide_index=True)
 
         with col_r:
             st.subheader("Financial (annual avg)")
             fin_data = {
-                "Metric": ["Baseline Electricity Cost", "With Battery",
-                           "Annual Saving", "Installed Cost", "Self-Consumption"],
+                "Metric": [
+                    "Baseline Electricity Cost",
+                    "With Battery Cost",
+                    "Bill Savings",
+                    "VPP Revenue",
+                    "Degradation Cost",
+                    "Net Annual Benefit",
+                    "Effective $/kWh stored",
+                    "Installed Cost",
+                    "Grid-Charged %",
+                ],
                 "Value": [
-                    _fmt_currency(summary.baseline_cost),
-                    _fmt_currency(summary.battery_cost),
-                    _fmt_currency(summary.annual_saving),
+                    _fmt_currency(summary.baseline_net_cost),
+                    _fmt_currency(summary.battery_net_cost),
+                    _fmt_currency(summary.bill_savings),
+                    _fmt_currency(summary.vpp_revenue),
+                    _fmt_currency(-summary.degradation_cost),
+                    _fmt_currency(summary.net_annual_benefit),
+                    f"${summary.effective_value_per_kwh:.3f}/kWh",
                     _fmt_currency(summary.installed_cost),
-                    f"{summary.self_consumption_pct:.1f}%",
+                    f"{summary.grid_charge_pct:.1f}%",
                 ],
             }
             st.dataframe(pd.DataFrame(fin_data), use_container_width=True, hide_index=True)
 
-    # -- TAB: Time Series Charts -----------------------------------
+    # ── TAB: Time Series ─────────────────────────────────────────────
     with tab_charts:
         ts_series = pd.to_datetime(result.timestamps)
         min_date = ts_series.min().date()
@@ -990,87 +1428,73 @@ def main():
             default_end = min(start_date + pd.Timedelta(days=7), max_date)
             end_date = st.date_input("To", default_end, min_value=min_date,
                                      max_value=max_date)
-
         if start_date > end_date:
             st.error("Start date must be before end date.")
         else:
             st.plotly_chart(plot_energy_profile(result, start_date, end_date),
                             use_container_width=True)
 
-    # -- TAB: Daily / Monthly --------------------------------------
+    # ── TAB: Daily / Monthly ─────────────────────────────────────────
     with tab_daily:
         st.plotly_chart(plot_daily_summary(result), use_container_width=True)
         st.plotly_chart(plot_monthly_savings(result, tariff_cfg),
                         use_container_width=True)
 
-    # -- TAB: Finance & Cash Flow ----------------------------------
+    # ── TAB: Finance ─────────────────────────────────────────────────
     with tab_finance:
         cf = build_cashflow(summary, fin_cfg)
-
         npv = cf["Discounted CF ($)"].sum()
         irr_val = compute_irr(cf["Cash Flow ($)"].tolist())
-        disc_pb_mask = cf["Cumulative Discounted ($)"] >= 0
-        disc_payback = cf.loc[disc_pb_mask, "Year"].min() if disc_pb_mask.any() else float("inf")
-        nom_pb_mask = cf["Cumulative ($)"] >= 0
-        nominal_payback = cf.loc[nom_pb_mask, "Year"].min() if nom_pb_mask.any() else float("inf")
-        total_nominal_return = cf["Cash Flow ($)"].sum()
+        disc_pb = cf.loc[cf["Cumulative Discounted ($)"] >= 0, "Year"].min() \
+            if (cf["Cumulative Discounted ($)"] >= 0).any() else float("inf")
+        nom_pb = cf.loc[cf["Cumulative ($)"] >= 0, "Year"].min() \
+            if (cf["Cumulative ($)"] >= 0).any() else float("inf")
 
         mc1, mc2, mc3, mc4, mc5 = st.columns(5)
         mc1.metric("NPV", _fmt_currency(npv))
-        mc2.metric("IRR", f"{irr_val * 100:.1f}%" if irr_val is not None else "N/A")
-        mc3.metric("Nominal Payback", _fmt_years(nominal_payback))
-        mc4.metric("Discounted Payback", _fmt_years(disc_payback))
+        mc2.metric("IRR", f"{irr_val*100:.1f}%" if irr_val else "N/A")
+        mc3.metric("Nominal Payback", _fmt_years(nom_pb))
+        mc4.metric("Discounted Payback", _fmt_years(disc_pb))
         mc5.metric(f"Total Return ({fin_cfg.analysis_years}yr)",
-                   _fmt_currency(total_nominal_return))
+                   _fmt_currency(cf["Cash Flow ($)"].sum()))
 
         st.divider()
         st.plotly_chart(plot_cashflow(cf), use_container_width=True)
 
-        with st.expander("\U0001F4CB Detailed Cash-Flow Table", expanded=False):
-            display_cf = cf.copy()
-            fmt_cols = {c: "${:,.2f}" for c in display_cf.columns if "$" in c}
-            fmt_cols["Degradation Factor"] = "{:.2f}"
-            fmt_cols["Price Escalation"] = "{:.3f}"
-            fmt_cols["Discount Factor"] = "{:.4f}"
+        with st.expander("📋 Detailed Cash-Flow Table", expanded=False):
+            fmt_cols = {c: "${:,.2f}" for c in cf.columns if "$" in c}
+            fmt_cols.update({"Degradation Factor": "{:.2f}",
+                             "Price Escalation": "{:.3f}",
+                             "Discount Factor": "{:.4f}"})
             st.dataframe(
-                display_cf.style.format(fmt_cols)
-                .applymap(lambda v: "color: #EF4444" if isinstance(v, (int, float)) and v < 0 else "",
-                          subset=[c for c in display_cf.columns if "$" in c]),
-                use_container_width=True, hide_index=True,
-            )
+                cf.style.format(fmt_cols).applymap(
+                    lambda v: "color: #EF4444"
+                    if isinstance(v, (int, float)) and v < 0 else "",
+                    subset=[c for c in cf.columns if "$" in c]),
+                use_container_width=True, hide_index=True)
 
         st.divider()
         st.subheader("Assumptions")
-        assumptions = (
-            f"The cash-flow model starts with the upfront battery cost "
-            f"(${summary.installed_cost:,.0f}) in year 0. "
-            f"Annual savings of ${summary.annual_saving:,.0f} are adjusted each year for "
-            f"electricity price escalation ({fin_cfg.electricity_escalation_pct:.1f}%/yr) "
-            f"and battery capacity degradation ({fin_cfg.battery_degradation_pct_pa:.1f}%/yr linear). "
-            f"The discount rate is {fin_cfg.discount_rate_pct:.1f}%. "
+        st.caption(
+            f"Cash flow starts with the upfront cost (${summary.installed_cost:,.0f}) in year 0. "
+            f"Annual net benefit of ${summary.net_annual_benefit:,.2f} includes bill savings "
+            f"(${summary.bill_savings:,.2f}), VPP revenue (${summary.vpp_revenue:,.2f}), "
+            f"minus degradation cost (${summary.degradation_cost:,.2f}). "
+            f"Adjusted each year for electricity price escalation "
+            f"({fin_cfg.electricity_escalation_pct:.1f}%/yr) and battery degradation "
+            f"({fin_cfg.battery_degradation_pct_pa:.1f}%/yr linear). "
+            f"Discount rate: {fin_cfg.discount_rate_pct:.1f}%."
         )
-        if fin_cfg.residual_value_pct > 0:
-            assumptions += (
-                f"A residual value of {fin_cfg.residual_value_pct:.0f}% of installed cost "
-                f"(${summary.installed_cost * fin_cfg.residual_value_pct / 100:,.0f}) "
-                f"is added in the final year. "
-            )
-        assumptions += (
-            "Savings are derived from the simulation's measured reduction in grid import "
-            "and increased self-consumption. No government rebates or VPP revenue are included."
-        )
-        st.caption(assumptions)
 
-    # -- TAB: Scenario Comparison ----------------------------------
+    # ── TAB: Scenario Comparison ──────────────────────────────────────
     with tab_compare:
         st.subheader("Compare Scenarios")
-        st.caption("Configure scenarios below. Each runs a separate simulation "
-                   "and results are compared side by side.")
+        st.caption("Each scenario runs a separate simulation. Results are compared side by side.")
 
         if "scenarios" not in st.session_state:
             st.session_state.scenarios = []
 
-        with st.expander("\u2795 Add scenarios to compare", expanded=True):
+        with st.expander("➕ Add scenarios to compare", expanded=True):
             sc_cols = st.columns(4)
             with sc_cols[0]:
                 sc_strategy = st.selectbox("Strategy", list(STRATEGIES.keys()),
@@ -1089,13 +1513,15 @@ def main():
                         min_soc_pct=float(min_soc),
                         max_soc_pct=float(max_soc),
                         initial_soc_pct=float(initial_soc),
-                        charge_rate_kw=charge_rate,
-                        discharge_rate_kw=discharge_rate,
+                        charge_rate_kw=sc_capacity / 2.0,
+                        discharge_rate_kw=sc_capacity / 2.0,
                         round_trip_efficiency=efficiency,
                         installed_cost_aud=float(sc_cost),
+                        degradation_cost_per_kwh=degrad_cost,
                     )
-                    _, sc_summary = run_simulation(df, sc_cfg, tariff_cfg, sc_strategy,
-                                                    selected_years, tou_cfg)
+                    _, sc_summary = run_simulation(df, sc_cfg, tariff_cfg,
+                                                   sc_strategy, selected_years,
+                                                   vpp_events_per_year=vpp_events)
                     st.session_state.scenarios.append(sc_summary)
 
             if st.button("Clear All Scenarios"):
@@ -1104,60 +1530,69 @@ def main():
         all_summaries = [summary] + st.session_state.scenarios
         if len(all_summaries) > 1:
             comp_df = pd.DataFrame([{
-                "Scenario": s.label,
-                "Annual Saving ($)": s.annual_saving,
-                "Payback (yrs)": s.simple_payback_years,
-                "Self-Sufficiency (%)": s.self_sufficiency_pct,
-                "Self-Consumption (%)": s.self_consumption_pct,
-                "Cycles/yr": s.cycles,
-                "Grid Import (kWh/yr)": s.battery_import_kwh,
-                "Grid Export (kWh/yr)": s.battery_export_kwh,
+                "Scenario":              s.label,
+                "Net Benefit ($/yr)":    s.net_annual_benefit,
+                "Bill Savings ($/yr)":   s.bill_savings,
+                "VPP Revenue ($/yr)":    s.vpp_revenue,
+                "Degradation ($/yr)":   -s.degradation_cost,
+                "Payback (yrs)":         s.simple_payback_years,
+                "Self-Sufficiency (%)":  s.self_sufficiency_pct,
+                "Self-Consumption (%)":  s.self_consumption_pct,
+                "Grid-Charged (%)":      s.grid_charge_pct,
+                "Cycles/yr":             s.cycles,
+                "Effective $/kWh":       s.effective_value_per_kwh,
             } for s in all_summaries])
 
             st.dataframe(
                 comp_df.style.format({
-                    "Annual Saving ($)": "${:,.2f}",
-                    "Payback (yrs)": "{:.1f}",
+                    "Net Benefit ($/yr)":   "${:,.2f}",
+                    "Bill Savings ($/yr)":  "${:,.2f}",
+                    "VPP Revenue ($/yr)":   "${:,.2f}",
+                    "Degradation ($/yr)":   "${:,.2f}",
+                    "Payback (yrs)":        "{:.1f}",
                     "Self-Sufficiency (%)": "{:.1f}",
                     "Self-Consumption (%)": "{:.1f}",
-                    "Cycles/yr": "{:.0f}",
-                    "Grid Import (kWh/yr)": "{:,.1f}",
-                    "Grid Export (kWh/yr)": "{:,.1f}",
-                }).highlight_max(subset=["Annual Saving ($)", "Self-Sufficiency (%)"],
-                                 color="#dcfce7")
-                  .highlight_min(subset=["Payback (yrs)", "Grid Import (kWh/yr)"],
-                                 color="#dcfce7"),
-                use_container_width=True, hide_index=True,
-            )
+                    "Grid-Charged (%)":     "{:.1f}",
+                    "Cycles/yr":            "{:.0f}",
+                    "Effective $/kWh":      "${:.3f}",
+                }).highlight_max(
+                    subset=["Net Benefit ($/yr)", "Self-Sufficiency (%)"],
+                    color="#dcfce7")
+                  .highlight_min(
+                    subset=["Payback (yrs)"],
+                    color="#dcfce7"),
+                use_container_width=True, hide_index=True)
+
             st.plotly_chart(plot_scenario_comparison(all_summaries),
                             use_container_width=True)
         else:
-            st.info("Add at least one scenario above to compare against "
-                    "the current configuration.")
+            st.info("Add at least one scenario above to compare against the current configuration.")
 
         hist = load_historical_results(hist_csv)
         if not hist.empty:
-            with st.expander("\U0001F4DC Historical simulation results (pre-computed reference)"):
+            with st.expander("📜 Historical simulation results (pre-computed reference)"):
                 st.dataframe(hist, use_container_width=True, hide_index=True)
 
-    # -- TAB: Raw Data ---------------------------------------------
+    # ── TAB: Raw Data ────────────────────────────────────────────────
     with tab_data:
-        st.subheader("Canonical 30-minute Dataset")
-        st.caption(f"{len(df):,} intervals  \u00b7  "
-                   f"{df['timestamp'].min()} \u2192 {df['timestamp'].max()}")
+        st.subheader("Canonical Dataset")
+        st.caption(f"{len(df):,} intervals  ·  "
+                   f"{df['timestamp'].min()} → {df['timestamp'].max()}")
         st.dataframe(df.head(200), use_container_width=True, hide_index=True)
 
         with st.expander("Simulation interval results (first 500 rows)"):
             sim_df = pd.DataFrame({
-                "timestamp": result.timestamps,
-                "pv_kwh": result.pv_kwh,
-                "load_kwh": result.load_kwh,
-                "ev_kwh": result.ev_kwh,
-                "soc_kwh": result.soc_kwh,
-                "batt_charge_kwh": result.battery_charge_kwh,
-                "batt_discharge_kwh": result.battery_discharge_kwh,
-                "grid_import_kwh": result.grid_import_kwh,
-                "grid_export_kwh": result.grid_export_kwh,
+                "timestamp":           result.timestamps,
+                "pv_kwh":              result.pv_kwh,
+                "load_kwh":            result.load_kwh,
+                "ev_kwh":              result.ev_kwh,
+                "soc_kwh":             result.soc_kwh,
+                "batt_charge_kwh":     result.battery_charge_kwh,
+                "batt_discharge_kwh":  result.battery_discharge_kwh,
+                "grid_import_kwh":     result.grid_import_kwh,
+                "grid_export_kwh":     result.grid_export_kwh,
+                "import_price":        result.import_price,
+                "vpp_event":           result.vpp_event,
             })
             st.dataframe(sim_df.head(500), use_container_width=True, hide_index=True)
 

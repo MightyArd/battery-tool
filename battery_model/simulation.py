@@ -84,6 +84,7 @@ class IntervalResult:
     vpp_event: bool              # True if interval is a VPP event
     vpp_revenue: float           # VPP event payment ($)
     degradation_cost: float      # Throughput degradation cost ($)
+    pv_curtailed_kwh: float      # PV generation curtailed by export cap (kWh)
 
 
 # ---------------------------------------------------------------------------
@@ -323,6 +324,11 @@ def run_simulation(
         grid_import_kwh = max(0.0, grid_import_kwh)
         grid_export_kwh = max(0.0, grid_export_kwh)
 
+        # --- Export cap (DNSP limit) ---
+        export_limit_kwh = config.export_limit_kw * dt
+        pv_curtailed_kwh = max(0.0, grid_export_kwh - export_limit_kwh)
+        grid_export_kwh = min(grid_export_kwh, export_limit_kwh)
+
         # --- Costs ---
         import_cost = grid_import_kwh * import_price_effective
         export_revenue = grid_export_kwh * export_price_effective
@@ -362,6 +368,7 @@ def run_simulation(
             "vpp_event":             vpp_event,
             "vpp_revenue":           round(vpp_revenue, 6),
             "degradation_cost":      round(degradation_cost, 6),
+            "pv_curtailed_kwh":      round(pv_curtailed_kwh, 6),
         })
 
     return pd.DataFrame(results)
@@ -381,6 +388,12 @@ def run_baseline(
     Returns a DataFrame with one row per interval showing the grid
     flows and costs without any battery dispatch.  This is used as
     the denominator in savings calculations.
+
+    For the wholesale scenario, import and export are settled at the
+    spot price so the baseline reflects what the household actually
+    pays under that tariff structure (without any storage benefit).
+    This ensures the bill-savings calculation is like-for-like: it
+    measures the value added by the battery, not the tariff difference.
     """
     tariff = config.tariff
     df = data.copy()
@@ -393,27 +406,39 @@ def run_baseline(
         else "non_ev_kwh" if "non_ev_kwh" in df.columns
         else None
     )
+    spot_col = "spot_price_kwh" if "spot_price_kwh" in df.columns else None
+
     if non_ev_col is None:
         raise ValueError("Dataset must contain load_non_ev_kwh or non_ev_kwh.")
 
+    export_limit_kwh = config.export_limit_kw * config.dt_hours
     results = []
 
     for row in df.itertuples(index=False):
         ts = row.timestamp
         pv = float(getattr(row, pv_col, 0.0)) if pv_col else 0.0
         non_ev = float(getattr(row, non_ev_col))
+        spot = float(getattr(row, spot_col)) if spot_col else float("nan")
         ev = ev_scheduler.get_ev_kwh(ts)
         total_load = non_ev + ev
 
-        import_price = (
-            tariff.tou_import_price(ts) if config.scenario == "tou"
-            else tariff.flat_import_rate
-        )
-        export_price = tariff.feed_in_tariff
+        # Pricing: wholesale baseline settles at spot; others use retail schedule
+        if config.scenario == "wholesale" and not np.isnan(spot):
+            import_price = spot
+            export_price = spot
+        elif config.scenario == "tou":
+            import_price = tariff.tou_import_price(ts)
+            export_price = tariff.feed_in_tariff
+        else:
+            import_price = tariff.flat_import_rate
+            export_price = tariff.feed_in_tariff
 
         net = total_load - pv
         grid_import = max(0.0, net)
         grid_export = max(0.0, -net)
+
+        # Apply the same export cap as the battery simulation
+        grid_export = min(grid_export, export_limit_kwh)
 
         results.append({
             "timestamp":       ts,

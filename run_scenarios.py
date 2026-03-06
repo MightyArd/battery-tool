@@ -65,6 +65,8 @@ def run_all_scenarios(
     prices: Optional[pd.Series],
     output_dir: Path,
     write_detail: bool = True,
+    export_limit_kw: float = 5.0,
+    wholesale_subscription_aud: float = 396.0,
 ) -> pd.DataFrame:
     """Run all scenarios × all battery sizes and return the KPI summary."""
 
@@ -99,6 +101,8 @@ def run_all_scenarios(
                 battery=batt,
                 tariff=tariff,
                 vpp=vpp_config,
+                export_limit_kw=export_limit_kw,
+                wholesale_subscription_aud_per_year=wholesale_subscription_aud,
             )
 
             # --- EV scheduler ---
@@ -151,6 +155,23 @@ def run_all_scenarios(
             print(f"done  (net benefit: ${kpis['net_annual_benefit']:.2f}/yr)")
 
     kpi_df = pd.DataFrame(all_kpis)
+
+    # --- Wholesale vs flat-tariff counterfactual ---
+    # For each battery size, compute the incremental benefit of using a
+    # wholesale plan instead of a standard flat-tariff plan (pv_buffer).
+    # This separates "tariff value" from "storage value" in the wholesale
+    # scenario, and is the Δ referred to in criterion #11 of the audit.
+    if "pv_buffer" in kpi_df["scenario"].values and "wholesale" in kpi_df["scenario"].values:
+        pv_buffer_benefits = (
+            kpi_df[kpi_df["scenario"] == "pv_buffer"]
+            .set_index("capacity_kwh")["net_annual_benefit"]
+        )
+        def _wholesale_delta(row):
+            if row["scenario"] == "wholesale" and row["capacity_kwh"] in pv_buffer_benefits.index:
+                return round(row["net_annual_benefit"] - pv_buffer_benefits[row["capacity_kwh"]], 2)
+            return None
+        kpi_df["wholesale_vs_flat_delta"] = kpi_df.apply(_wholesale_delta, axis=1)
+
     kpi_df.to_csv(output_dir / "kpis_summary.csv", index=False)
 
     summary = summary_table({
@@ -202,6 +223,22 @@ def parse_args():
     ap.add_argument(
         "--fit", type=float, default=0.05,
         help="Feed-in tariff in $/kWh (default: 0.05).",
+    )
+    ap.add_argument(
+        "--export-limit", type=float, default=5.0,
+        help=(
+            "DNSP export cap in kW (default: 5.0). "
+            "This is the maximum power that can be exported to the grid at "
+            "any instant. Set to a very large number to disable (not recommended)."
+        ),
+    )
+    ap.add_argument(
+        "--subscription-cost", type=float, default=396.0,
+        help=(
+            "Annual wholesale plan subscription fee in AUD (default: 396.0). "
+            "Deducted from the wholesale scenario net benefit. "
+            "Update to the current Amber Electric plan rate before reporting."
+        ),
     )
     return ap.parse_args()
 
@@ -259,6 +296,8 @@ def main():
         prices=prices,
         output_dir=RESULTS_DIR,
         write_detail=not args.no_detail,
+        export_limit_kw=args.export_limit,
+        wholesale_subscription_aud=args.subscription_cost,
     )
 
     print(f"\n\nResults written to {RESULTS_DIR}/")
