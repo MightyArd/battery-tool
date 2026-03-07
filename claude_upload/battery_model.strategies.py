@@ -36,8 +36,115 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from typing import Dict, Any, Optional, List
+import datetime
 import numpy as np
 import pandas as pd
+
+
+# ---------------------------------------------------------------------------
+# Price forecast model (used by wholesale MPC strategy)
+# ---------------------------------------------------------------------------
+
+class PriceForecast:
+    """Time-of-day seasonal mean + AR(1) residual price forecast.
+
+    Fitted once on the full price history passed to MPCArbitrageEngine.
+    For each simulation day, predict() returns a forecast price Series
+    with the same DatetimeIndex as the actual data, so that dispatch
+    timestamp sets built from the forecast are directly compatible with
+    the simulation loop.
+
+    Algorithm
+    ---------
+    For each 5-minute interval-of-day, compute the historical mean
+    grouped by calendar month (288 intervals × 12 months = 3,456 cells).
+    On the day being forecast, add an AR(1) adjustment equal to
+    AR1_COEFF × (yesterday's observed daily mean − yesterday's expected
+    daily mean from the TOD table).  This captures short-term price-level
+    persistence without exposing intraday spikes to the optimiser.
+
+    Rationale: AR1_COEFF = 0.3 is conservative.  Empirical NEM studies
+    suggest 1-day price autocorrelation around 0.2–0.4 at the daily
+    level; 0.3 sits in the middle and prevents a single extreme day from
+    dominating the following day's schedule.
+    """
+
+    AR1_COEFF: float = 0.3
+
+    def __init__(self, price_series: pd.Series) -> None:
+        """
+        Parameters
+        ----------
+        price_series : pd.Series
+            DatetimeIndex at 5-min resolution, values in $/kWh.
+            Must cover the full simulation window.
+        """
+        self._prices = price_series.copy()
+        self._fit()
+
+    def _fit(self) -> None:
+        s = self._prices
+        month_idx = s.index.month
+        iod_idx = s.index.hour * 12 + s.index.minute // 5
+
+        # TOD mean: (month, interval_of_day) → mean $/kWh
+        self._tod_mean: pd.Series = (
+            s.groupby([month_idx, iod_idx]).mean()
+        )
+        self._tod_mean.index.names = ["month", "iod"]
+
+        # Daily mean indexed by datetime.date (for AR(1) adjustment)
+        self._daily_mean: pd.Series = s.groupby(s.index.date).mean()
+
+    def _tod_value(self, month_val: int, iod_val: int) -> float:
+        """Look up the historical mean for a given month and interval-of-day."""
+        try:
+            return float(self._tod_mean.loc[(month_val, iod_val)])
+        except KeyError:
+            # Sparse data: fall back to overall iod mean across all months
+            try:
+                return float(
+                    self._tod_mean.groupby(level="iod").mean().loc[iod_val]
+                )
+            except KeyError:
+                return float(self._prices.mean())
+
+    def predict(self, date: datetime.date) -> pd.Series:
+        """Return a forecast price Series for every 5-min interval on *date*.
+
+        The returned Series has exactly the same DatetimeIndex as the
+        actual prices for that date, so downstream code can use the
+        forecast timestamps as dispatch schedule keys interchangeably
+        with actual data timestamps.
+
+        Returns an empty Series if the date has no data (edge case).
+        """
+        day_actual = self._prices[self._prices.index.date == date]
+        if day_actual.empty:
+            return pd.Series(dtype=float)
+
+        # AR(1) adjustment from yesterday's deviation
+        yesterday = date - datetime.timedelta(days=1)
+        if yesterday in self._daily_mean.index:
+            yesterday_actual_mean = float(self._daily_mean[yesterday])
+            # Expected daily mean for yesterday = average of TOD means for
+            # yesterday's month across all 288 intervals of that day
+            ym = yesterday.month
+            yesterday_expected_mean = float(np.mean([
+                self._tod_value(ym, i) for i in range(288)
+            ]))
+            ar1_adjustment = self.AR1_COEFF * (
+                yesterday_actual_mean - yesterday_expected_mean
+            )
+        else:
+            ar1_adjustment = 0.0
+
+        # Build forecast
+        forecast_values = np.array([
+            self._tod_value(ts.month, ts.hour * 12 + ts.minute // 5) + ar1_adjustment
+            for ts in day_actual.index
+        ])
+        return pd.Series(forecast_values, index=day_actual.index, dtype=float)
 
 
 # ---------------------------------------------------------------------------
@@ -205,9 +312,10 @@ class MPCArbitrageEngine(Strategy):
     - Once per calendar day (at the first interval of each day), builds a
       day plan by identifying the cheapest intervals for charging and the
       most expensive intervals for discharging.
-    - The plan is based on the day's price series from the dataset (which
-      acts as a 24-hour ahead forecast — realistic for Amber customers
-      who receive day-ahead price projections).
+    - The plan is built from a price *forecast* (PriceForecast), not from
+      actual future prices.  This prevents look-ahead bias: a real Amber
+      customer receives indicative day-ahead projections and acts on them,
+      but cannot see intraday spikes before they occur.
     - Dispatch is only executed if the expected spread exceeds the minimum
       required to cover round-trip losses plus degradation cost.
 
@@ -215,34 +323,39 @@ class MPCArbitrageEngine(Strategy):
     - Each kWh cycled costs degradation_cost_per_kwh (from BatteryConfig).
     - This is factored into the minimum viable spread calculation.
 
-    Avoiding perfect foresight:
-    - The day plan uses the price series as a schedule-consistent forecast.
-      For a typical-year simulation this is a reasonable approximation since
-      the typical year IS the expected future.
-    - For historical backtesting, the caller should pass only lagged prices
-      to avoid look-ahead bias (see simulation.py for how this is handled).
+    Dispatch discipline:
+    - Outside of planned charge/discharge windows the strategy idles.
+    - The battery does NOT discharge opportunistically to cover load deficits
+      outside planned windows.  Doing so is a self-consumption heuristic
+      that conflicts with the arbitrage objective: it drains SOC that should
+      be held for high-price dispatch windows.
+    - PV surplus is still absorbed (free energy) regardless of the plan.
     """
     name = "wholesale"
 
-    def __init__(self, price_series: pd.Series):
+    def __init__(self, price_series: pd.Series) -> None:
         """
         Parameters
         ----------
         price_series : pd.Series
             Index = pd.Timestamp (5-min), values = spot_price_kwh.
-            The full simulation period's price series.  Day plans are
-            sliced from this at runtime.
+            The full simulation period's price series.  Used to fit the
+            PriceForecast; day plans are built from forecasts at runtime.
         """
-        self._prices = price_series
+        self._forecast = PriceForecast(price_series)
         self._current_date: Optional[pd.Timestamp] = None
         self._charge_set: set = set()    # Timestamps: charge this interval
         self._discharge_set: set = set() # Timestamps: discharge this interval
 
     def _build_day_plan(self, date, batt) -> None:
-        """Precompute charge/discharge timestamps for a calendar day."""
-        day_prices = self._prices[
-            (self._prices.index.date == date)
-        ]
+        """Precompute charge/discharge timestamps for a calendar day.
+
+        Uses the price forecast rather than actual prices to avoid
+        look-ahead bias.  The forecast timestamps are compatible with
+        the simulation's actual timestamp index, so dispatch sets can
+        be used directly in decide().
+        """
+        day_prices = self._forecast.predict(date)
         if day_prices.empty:
             self._charge_set = set()
             self._discharge_set = set()
@@ -314,12 +427,10 @@ class MPCArbitrageEngine(Strategy):
             headroom_kw = max(0.0, batt.max_soc_kwh - soc) / dt
             return min(headroom_kw, batt.max_charge_kw)
 
-        # Default: cover load deficit from battery (opportunistic)
-        deficit_kw = abs(net) / dt
-        available_kw = max(0.0, soc - batt.min_soc_kwh) / dt
-        if available_kw > 0:
-            return -min(deficit_kw, available_kw, batt.max_discharge_kw)
-
+        # Outside planned windows: idle.
+        # Do NOT discharge to cover load deficit here — that is a
+        # self-consumption heuristic that depletes SOC reserved for
+        # arbitrage dispatch windows.
         return 0.0
 
 
@@ -389,6 +500,58 @@ class ExternalDispatchWrapper(Strategy):
 
 
 # ---------------------------------------------------------------------------
+# F. ZeroHero / Globird Energy scenario
+# ---------------------------------------------------------------------------
+
+class ZeroHeroController(Strategy):
+    """Globird Energy ZeroHero battery dispatch strategy.
+
+    Rules:
+    - Absorb PV surplus preferentially (any time).
+    - Charge to maximum capacity between 11:00-14:00 (solar peak hours).
+    - Export at maximum rate (5 kW) between 18:00-20:00.
+    - Otherwise: only discharge to serve household load (do not import from grid).
+    """
+    name = "zerohero"
+
+    def decide(self, context: Dict[str, Any]) -> float:
+        pv = context["pv_kwh"]
+        load = context["load_kwh"]
+        soc = context["soc_kwh"]
+        batt = context["battery"]
+        ts = context["timestamp"]
+        dt = context.get("dt_hours", 1 / 12)
+
+        net = pv - load
+
+        # Priority 1: Absorb PV surplus (always)
+        if net > 0:
+            surplus_kw = net / dt
+            return min(surplus_kw, batt.max_charge_kw)
+
+        # Priority 2: Export during peak export window (18:00-20:00)
+        hour = ts.hour
+        if 18 <= hour < 20:
+            available_kw = max(0.0, soc - batt.min_soc_kwh) / dt
+            return -min(available_kw, 5.0, batt.max_discharge_kw)
+
+        # Priority 3: Charge during designated charge window (11:00-14:00)
+        if 11 <= hour < 14:
+            headroom_kw = (batt.max_soc_kwh - soc) / dt
+            return min(headroom_kw, batt.max_charge_kw)
+
+        # Otherwise: Passively discharge to meet load (no grid import)
+        # If load > PV (net < 0), pull from battery proportionally
+        if net < 0:
+            needed_kw = -net / dt
+            available_from_battery = max(0.0, soc - batt.min_soc_kwh) / dt
+            return -min(needed_kw, available_from_battery, batt.max_discharge_kw)
+
+        # Idle (no action needed)
+        return 0.0
+
+
+# ---------------------------------------------------------------------------
 # Factory
 # ---------------------------------------------------------------------------
 
@@ -398,6 +561,7 @@ STRATEGY_MAP = {
     "tou":       TariffOptimiser,
     "wholesale": MPCArbitrageEngine,
     "vpp":       ExternalDispatchWrapper,
+    "zerohero":  ZeroHeroController,
 }
 
 
@@ -432,8 +596,11 @@ def build_strategy(
             raise ValueError("event_timestamps required for vpp strategy")
         return ExternalDispatchWrapper(base_strategy, event_timestamps, buffer_timestamps)
 
+    elif s == "zerohero":
+        return ZeroHeroController()
+
     else:
         raise ValueError(
             f"Unknown scenario {scenario!r}. "
-            f"Choose from: passive, pv_buffer, tou, wholesale, vpp."
+            f"Choose from: passive, pv_buffer, tou, wholesale, vpp, zerohero."
         )

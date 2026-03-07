@@ -27,11 +27,19 @@ class BatteryConfig:
     half the round-trip loss.  This is accurate for AC-coupled systems.
 
     Degradation cost is applied per kWh of energy throughput (charge or
-    discharge) and is subtracted from trading revenue in the wholesale
-    scenario.  It represents the amortised cost of capacity fade.
+    discharge) and is used in dispatch decisions to prevent uneconomic
+    cycling. It represents the marginal cost signal for capacity fade.
+
+    Rated cycle life is the number of full cycles before replacement is
+    needed. If annual cycles exceed this, a replacement cost equal to
+    the installed cost is added to annual costs.
+
+    Fixed O&M cost is applied as a percentage of capital cost per year,
+    following NREL's approach for representing degradation-related costs.
+
     Chemistry guidance:
-      NMC (e.g. Tesla Powerwall, BYD HVM):  $0.10–$0.15/kWh
-      LFP (e.g. Sungrow SBR, BYD LVL):     $0.04–$0.06/kWh
+      NMC (e.g. Tesla Powerwall, BYD HVM):  $0.10–$0.15/kWh, 6000 cycles
+      LFP (e.g. Sungrow SBR, BYD LVL):     $0.04–$0.06/kWh, 10000 cycles
     The default of $0.12/kWh is conservative for NMC; update to match
     the installed chemistry before reporting results.
     """
@@ -40,7 +48,9 @@ class BatteryConfig:
     max_discharge_kw: float      # Maximum AC discharge power
     roundtrip_efficiency: float = 0.90   # End-to-end round-trip
     min_soc_fraction: float = 0.10       # Reserve (fraction of capacity)
-    degradation_cost_per_kwh: float = 0.12  # $/kWh throughput
+    degradation_cost_per_kwh: float = 0.12  # $/kWh throughput (for dispatch)
+    rated_cycles: int = 6000    # Rated cycle life before replacement
+    fixed_om_pct_capital: float = 0.025  # Fixed O&M as % of capital cost/year
 
     @property
     def min_soc_kwh(self) -> float:
@@ -62,6 +72,24 @@ class BatteryConfig:
     def max_discharge_kwh(self, dt_h: float) -> float:
         """Maximum energy that can leave the battery in one interval."""
         return self.max_discharge_kw * dt_h
+
+    @classmethod
+    def gw_esa_3_10kw(cls) -> "BatteryConfig":
+        """Configuration for GoodWe ESA-3-10kW battery system.
+        
+        Based on datasheet specifications.
+        Assumes single unit; scale capacity and power for multiple units.
+        """
+        return cls(
+            capacity_kwh=10.24,  # Nominal capacity
+            max_charge_kw=10.0,
+            max_discharge_kw=10.0,
+            roundtrip_efficiency=0.95,
+            min_soc_fraction=0.10,  # Conservative
+            degradation_cost_per_kwh=0.12,
+            rated_cycles=6000,  # Conservative for NMC
+            fixed_om_pct_capital=0.025,
+        )
 
 
 # ---------------------------------------------------------------------------

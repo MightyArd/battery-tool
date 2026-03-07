@@ -17,15 +17,16 @@ distinct, non-overlapping revenue streams:
   arbitrage_profit    = sum(export_revenue) - sum(import_cost) adjusted
                         for the wholesale price differential  [wholesale only]
   vpp_revenue         = sum(event payments)  [vpp only]
-  degradation_cost    = sum(throughput_kwh) * degradation_cost_per_kwh
+  fixed_om_cost       = fixed_om_pct_capital * installed_cost_aud
+                        (NREL approach: degradation as fixed O&M)
+  replacement_cost    = installed_cost_aud if cycles_per_year > rated_cycles else 0
+                        (finite battery life modeling)
 
-  net_annual_benefit  = bill_savings + vpp_revenue - degradation_cost
+  net_annual_benefit  = bill_savings + vpp_revenue - fixed_om_cost - replacement_cost
 
-Note: degradation_cost is subtracted in evaluation for ALL scenarios so
-that comparisons are like-for-like.  The wholesale strategy accounts
-for it in dispatch decisions; other strategies do not — this produces
-conservative KPIs for the simpler strategies (correct behaviour, since
-degradation is a real cost regardless of how the battery is used).
+Note: degradation_cost_per_kwh is used only in dispatch decisions to prevent
+uneconomic cycling; it is not charged in financial KPIs to avoid double-counting
+with capacity fade (represented via fixed O&M) and finite life (replacement cost).
 """
 
 from __future__ import annotations
@@ -96,7 +97,13 @@ def compute_kpis(
 
     bill_savings           = baseline_net_cost - scenario_net_cost
     vpp_revenue_total      = s["vpp_revenue"].sum()
-    degradation_cost_total = total_throughput_kwh * batt.degradation_cost_per_kwh
+
+    # Fixed O&M cost (NREL approach: degradation as 2.5% of capital per year)
+    fixed_om_cost = batt.fixed_om_pct_capital * installed_cost_aud if installed_cost_aud else 0.0
+
+    # Replacement cost if battery life exceeded within analysis period
+    cycles_per_year        = total_charge_kwh / batt.capacity_kwh if batt.capacity_kwh > 0 else 0.0
+    replacement_cost = installed_cost_aud if cycles_per_year > batt.rated_cycles else 0.0
 
     # Wholesale plan fixed subscription fee (deducted for wholesale scenario only)
     subscription_cost = (
@@ -104,7 +111,7 @@ def compute_kpis(
         if config.scenario == "wholesale" else 0.0
     )
 
-    net_annual_benefit     = bill_savings + vpp_revenue_total - degradation_cost_total - subscription_cost
+    net_annual_benefit     = bill_savings + vpp_revenue_total - fixed_om_cost - replacement_cost - subscription_cost
 
     # ---- Cycles (energy-throughput method) ----
     # One full cycle = charging capacity_kwh then discharging capacity_kwh.
@@ -230,7 +237,8 @@ def compute_kpis(
         "scenario_net_cost":        round(scenario_net_cost, 2),
         "bill_savings":             round(bill_savings, 2),
         "vpp_revenue":              round(vpp_revenue_total, 2),
-        "degradation_cost":         round(degradation_cost_total, 2),
+        "fixed_om_cost":            round(fixed_om_cost, 2),
+        "replacement_cost":         round(replacement_cost, 2),
         "subscription_cost":        round(subscription_cost, 2),
         "net_annual_benefit":       round(net_annual_benefit, 2),
 
@@ -321,7 +329,8 @@ def summary_table(
         "bill_savings",
         "subscription_cost",
         "vpp_revenue",
-        "degradation_cost",
+        "fixed_om_cost",
+        "replacement_cost",
         "cycles_per_year",
         "self_consumption_pct",
         "self_sufficiency_pct",
@@ -341,7 +350,8 @@ def summary_table(
         "bill_savings":             "Bill savings ($/yr)",
         "subscription_cost":        "Subscription cost ($/yr)",
         "vpp_revenue":              "VPP revenue ($/yr)",
-        "degradation_cost":         "Degradation cost ($/yr)",
+        "fixed_om_cost":            "Fixed O&M ($/yr)",
+        "replacement_cost":         "Replacement cost ($/yr)",
         "cycles_per_year":          "Cycles/yr",
         "self_consumption_pct":     "Self-consumption %",
         "self_sufficiency_pct":     "Self-sufficiency %",

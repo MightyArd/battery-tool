@@ -38,11 +38,11 @@ VPP revenue:
     applied to discharge_delivered_kwh during event intervals only.
 
 Degradation cost:
-    Applied in evaluation.py at the scenario level, not per interval,
-    to keep interval-level output free of scenario-specific adjustments.
-    Exception: the wholesale strategy already accounts for degradation
-    in its dispatch decisions; evaluation.py still charges it for
-    transparency and to allow cross-scenario comparison.
+    Calculated per interval for record-keeping, but not used in financial
+    KPIs. The per-kWh cost is used only in dispatch decisions to prevent
+    uneconomic cycling. Financial degradation costs are modeled as fixed
+    O&M (NREL approach) and finite battery life (replacement cost) in
+    evaluation.py.
 """
 
 from __future__ import annotations

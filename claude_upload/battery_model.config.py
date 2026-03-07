@@ -29,7 +29,11 @@ class BatteryConfig:
     Degradation cost is applied per kWh of energy throughput (charge or
     discharge) and is subtracted from trading revenue in the wholesale
     scenario.  It represents the amortised cost of capacity fade.
-    A typical value is $0.10–$0.15/kWh for a lithium-ion system.
+    Chemistry guidance:
+      NMC (e.g. Tesla Powerwall, BYD HVM):  $0.10–$0.15/kWh
+      LFP (e.g. Sungrow SBR, BYD LVL):     $0.04–$0.06/kWh
+    The default of $0.12/kWh is conservative for NMC; update to match
+    the installed chemistry before reporting results.
     """
     capacity_kwh: float          # Usable nameplate capacity
     max_charge_kw: float         # Maximum AC charge power
@@ -58,6 +62,22 @@ class BatteryConfig:
     def max_discharge_kwh(self, dt_h: float) -> float:
         """Maximum energy that can leave the battery in one interval."""
         return self.max_discharge_kw * dt_h
+
+    @classmethod
+    def gw_esa_3_10kw(cls) -> "BatteryConfig":
+        """Configuration for GoodWe ESA-3-10kW battery system.
+        
+        Based on datasheet specifications.
+        Assumes single unit; scale capacity and power for multiple units.
+        """
+        return cls(
+            capacity_kwh=10.24,  # Nominal capacity
+            max_charge_kw=10.0,
+            max_discharge_kw=10.0,
+            roundtrip_efficiency=0.95,
+            min_soc_fraction=0.10,  # Conservative
+            degradation_cost_per_kwh=0.12,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +176,21 @@ class SimulationConfig:
     tariff: TariffConfig = field(default_factory=TariffConfig)
     vpp: VPPConfig = field(default_factory=VPPConfig)
     dt_minutes: int = 5      # Interval length in minutes
+
+    # --- Grid connection limits ---
+    export_limit_kw: float = 5.0
+    # Maximum power that can be exported to the grid at any instant (kW).
+    # Enforced as a hard per-interval cap on grid_export_kwh.
+    # 5 kW is the standard Victorian residential limit; update to match
+    # the actual DNSP export constraint for the connection being modelled.
+    # Set to float('inf') to disable (not recommended for reporting).
+
+    # --- Wholesale plan fixed costs ---
+    wholesale_subscription_aud_per_year: float = 396.0
+    # Annual fixed fee for a wholesale-exposure plan such as Amber Electric.
+    # Deducted from net_annual_benefit in evaluation for the wholesale scenario
+    # only, so that payback comparisons against standard retail tariffs are
+    # like-for-like.  Update to the current plan rate before reporting.
 
     @property
     def dt_hours(self) -> float:

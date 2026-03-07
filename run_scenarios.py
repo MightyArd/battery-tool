@@ -53,6 +53,7 @@ SCENARIOS = [
     "tou",
     "wholesale",
     "vpp",
+    "zerohero",
 ]
 
 

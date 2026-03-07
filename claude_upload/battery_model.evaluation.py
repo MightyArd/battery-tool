@@ -98,7 +98,13 @@ def compute_kpis(
     vpp_revenue_total      = s["vpp_revenue"].sum()
     degradation_cost_total = total_throughput_kwh * batt.degradation_cost_per_kwh
 
-    net_annual_benefit     = bill_savings + vpp_revenue_total - degradation_cost_total
+    # Wholesale plan fixed subscription fee (deducted for wholesale scenario only)
+    subscription_cost = (
+        config.wholesale_subscription_aud_per_year
+        if config.scenario == "wholesale" else 0.0
+    )
+
+    net_annual_benefit     = bill_savings + vpp_revenue_total - degradation_cost_total - subscription_cost
 
     # ---- Cycles (energy-throughput method) ----
     # One full cycle = charging capacity_kwh then discharging capacity_kwh.
@@ -142,6 +148,60 @@ def compute_kpis(
     vpp_events = s["vpp_event"].sum()
     vpp_energy_dispatched  = s.loc[s["vpp_event"], "discharge_delivered_kwh"].sum()
 
+    # ---- Wholesale-specific diagnostics ----
+
+    # (a) Revenue contribution from top-1% spot price intervals.
+    # Identifies over-reliance on rare spike events — if this dominates
+    # total benefit, results are highly sensitive to spike assumptions.
+    if "spot_price" in s.columns and not s["spot_price"].isna().all():
+        spike_threshold = s["spot_price"].quantile(0.99)
+        spike_mask = s["spot_price"] >= spike_threshold
+        spike_net_revenue = (
+            s.loc[spike_mask, "export_revenue"].sum()
+            - s.loc[spike_mask, "import_cost"].sum()
+        )
+    else:
+        spike_net_revenue = float("nan")
+
+    # (b) Average arbitrage spread captured per kWh discharged.
+    # Charge intervals: battery is charging (batt_charge_kwh > 0)
+    # Discharge intervals: battery is discharging (batt_discharge_kwh > 0)
+    # Only meaningful for the wholesale scenario; returns NaN otherwise.
+    if "spot_price" in s.columns and not s["spot_price"].isna().all():
+        charge_mask    = s["batt_charge_kwh"] > 1e-6
+        discharge_mask = s["batt_discharge_kwh"] > 1e-6
+        avg_charge_price    = (
+            (s.loc[charge_mask,    "spot_price"] * s.loc[charge_mask,    "batt_charge_kwh"]).sum()
+            / s.loc[charge_mask,    "batt_charge_kwh"].sum()
+            if charge_mask.any() else float("nan")
+        )
+        avg_discharge_price = (
+            (s.loc[discharge_mask, "spot_price"] * s.loc[discharge_mask, "batt_discharge_kwh"]).sum()
+            / s.loc[discharge_mask, "batt_discharge_kwh"].sum()
+            if discharge_mask.any() else float("nan")
+        )
+        avg_arbitrage_spread = (
+            avg_discharge_price - avg_charge_price
+            if not (np.isnan(avg_charge_price) or np.isnan(avg_discharge_price))
+            else float("nan")
+        )
+    else:
+        avg_charge_price    = float("nan")
+        avg_discharge_price = float("nan")
+        avg_arbitrage_spread = float("nan")
+
+    # (c) Export saturation: fraction of intervals where grid export hit the cap.
+    # High saturation indicates the export limit is binding and PV curtailment
+    # is material; results should be treated with care if this exceeds ~10%.
+    export_cap_kwh = getattr(config, "export_limit_kw", float("inf")) * dt
+    if "pv_curtailed_kwh" in s.columns:
+        curtailed_intervals = (s["pv_curtailed_kwh"] > 1e-6).sum()
+        export_saturated_pct = curtailed_intervals / max(len(s), 1) * 100.0
+        total_pv_curtailed_kwh = s["pv_curtailed_kwh"].sum()
+    else:
+        export_saturated_pct = float("nan")
+        total_pv_curtailed_kwh = float("nan")
+
     # ---- Effective $/kWh stored ----
     # Net benefit per kWh cycled through the battery.
     effective_value_per_kwh = (net_annual_benefit / total_charge_kwh
@@ -171,6 +231,7 @@ def compute_kpis(
         "bill_savings":             round(bill_savings, 2),
         "vpp_revenue":              round(vpp_revenue_total, 2),
         "degradation_cost":         round(degradation_cost_total, 2),
+        "subscription_cost":        round(subscription_cost, 2),
         "net_annual_benefit":       round(net_annual_benefit, 2),
 
         # Battery metrics
@@ -180,6 +241,20 @@ def compute_kpis(
         "grid_charge_pct":          round(grid_charge_pct, 1),
         "export_reduction_pct":     round(export_reduction_pct, 1),
         "effective_value_per_kwh":  round(effective_value_per_kwh, 4),
+        "total_pv_curtailed_kwh":   (round(total_pv_curtailed_kwh, 1)
+                                     if not np.isnan(total_pv_curtailed_kwh) else None),
+        "export_saturated_pct":     (round(export_saturated_pct, 1)
+                                     if not np.isnan(export_saturated_pct) else None),
+
+        # Wholesale arbitrage diagnostics
+        "avg_charge_price_kwh":     (round(avg_charge_price, 6)
+                                     if not np.isnan(avg_charge_price) else None),
+        "avg_discharge_price_kwh":  (round(avg_discharge_price, 6)
+                                     if not np.isnan(avg_discharge_price) else None),
+        "avg_arbitrage_spread_kwh": (round(avg_arbitrage_spread, 6)
+                                     if not np.isnan(avg_arbitrage_spread) else None),
+        "spike_net_revenue":        (round(spike_net_revenue, 2)
+                                     if not np.isnan(spike_net_revenue) else None),
 
         # VPP metrics
         "vpp_event_count":          int(vpp_events),
@@ -244,12 +319,16 @@ def summary_table(
     display_cols = [
         "net_annual_benefit",
         "bill_savings",
+        "subscription_cost",
         "vpp_revenue",
         "degradation_cost",
         "cycles_per_year",
         "self_consumption_pct",
         "self_sufficiency_pct",
         "grid_charge_pct",
+        "export_saturated_pct",
+        "avg_arbitrage_spread_kwh",
+        "spike_net_revenue",
         "effective_value_per_kwh",
         "simple_payback_years",
     ]
@@ -258,14 +337,18 @@ def summary_table(
 
     available = [c for c in display_cols if c in df.columns]
     return df[available].rename(columns={
-        "net_annual_benefit":    "Net benefit ($/yr)",
-        "bill_savings":          "Bill savings ($/yr)",
-        "vpp_revenue":           "VPP revenue ($/yr)",
-        "degradation_cost":      "Degradation cost ($/yr)",
-        "cycles_per_year":       "Cycles/yr",
-        "self_consumption_pct":  "Self-consumption %",
-        "self_sufficiency_pct":  "Self-sufficiency %",
-        "grid_charge_pct":       "Grid-charged %",
-        "effective_value_per_kwh": "Effective $/kWh",
-        "simple_payback_years":  "Payback (yrs)",
+        "net_annual_benefit":       "Net benefit ($/yr)",
+        "bill_savings":             "Bill savings ($/yr)",
+        "subscription_cost":        "Subscription cost ($/yr)",
+        "vpp_revenue":              "VPP revenue ($/yr)",
+        "degradation_cost":         "Degradation cost ($/yr)",
+        "cycles_per_year":          "Cycles/yr",
+        "self_consumption_pct":     "Self-consumption %",
+        "self_sufficiency_pct":     "Self-sufficiency %",
+        "grid_charge_pct":          "Grid-charged %",
+        "export_saturated_pct":     "Export saturated %",
+        "avg_arbitrage_spread_kwh": "Avg arb spread ($/kWh)",
+        "spike_net_revenue":        "Spike revenue top-1% ($)",
+        "effective_value_per_kwh":  "Effective $/kWh",
+        "simple_payback_years":     "Payback (yrs)",
     })

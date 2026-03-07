@@ -500,6 +500,59 @@ class ExternalDispatchWrapper(Strategy):
 
 
 # ---------------------------------------------------------------------------
+# F. ZeroHero / Globird Energy scenario
+# ---------------------------------------------------------------------------
+
+class ZeroHeroController(Strategy):
+    """Globird Energy ZeroHero battery dispatch strategy.
+
+    Rules:
+    - Absorb PV surplus preferentially (any time).
+    - Charge to maximum capacity between 11:00-14:00 (solar peak hours).
+    - Export at maximum rate (5 kW) between 18:00-20:00.
+    - Otherwise: only discharge to serve household load (do not import from grid).
+    """
+    name = "zerohero"
+
+    def decide(self, context: Dict[str, Any]) -> float:
+        pv = context["pv_kwh"]
+        load = context["load_kwh"]
+        soc = context["soc_kwh"]
+        batt = context["battery"]
+        ts = context["timestamp"]
+        dt = context.get("dt_hours", 1 / 12)
+
+        net = pv - load
+        hour = ts.hour
+
+        # Priority 1: Charge at maximum rate during solar peak window (11:00-14:00).
+        # Must come before PV-surplus check so the battery fills at max rate (not just
+        # surplus rate), ensuring it is full before the evening export window.
+        if 11 <= hour < 14:
+            headroom_kw = max(0.0, batt.max_soc_kwh - soc) / dt
+            return min(headroom_kw, batt.max_charge_kw)
+
+        # Priority 2: Export at maximum rate during peak export window (18:00-20:00).
+        if 18 <= hour < 20:
+            available_kw = max(0.0, soc - batt.min_soc_kwh) / dt
+            return -min(available_kw, 5.0, batt.max_discharge_kw)
+
+        # Priority 3: Absorb any PV surplus outside the above windows.
+        if net > 0:
+            surplus_kw = net / dt
+            return min(surplus_kw, batt.max_charge_kw)
+
+        # Otherwise: Discharge from battery to serve load — avoid grid import.
+        if net < 0:
+            needed_kw = -net / dt
+            available_from_battery = max(0.0, soc - batt.min_soc_kwh) / dt
+            return -min(needed_kw, available_from_battery, batt.max_discharge_kw)
+
+        # Idle (no action needed)
+        return 0.0
+
+
+# ---------------------------------------------------------------------------
 # Factory
 # ---------------------------------------------------------------------------
 
@@ -509,6 +562,7 @@ STRATEGY_MAP = {
     "tou":       TariffOptimiser,
     "wholesale": MPCArbitrageEngine,
     "vpp":       ExternalDispatchWrapper,
+    "zerohero":  ZeroHeroController,
 }
 
 
@@ -543,8 +597,11 @@ def build_strategy(
             raise ValueError("event_timestamps required for vpp strategy")
         return ExternalDispatchWrapper(base_strategy, event_timestamps, buffer_timestamps)
 
+    elif s == "zerohero":
+        return ZeroHeroController()
+
     else:
         raise ValueError(
             f"Unknown scenario {scenario!r}. "
-            f"Choose from: passive, pv_buffer, tou, wholesale, vpp."
+            f"Choose from: passive, pv_buffer, tou, wholesale, vpp, zerohero."
         )
