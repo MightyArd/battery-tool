@@ -10,8 +10,28 @@ All power values are in kW.  Time resolution is 5 minutes (dt = 1/12 h).
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from typing import Tuple
+
+
+# Degradation cost ranges ($/kWh throughput) and defaults by battery chemistry.
+# Used for dispatch-threshold validation in BatteryConfig.__post_init__ and
+# for setting sensible defaults in run_scenarios.py.
+CHEMISTRY_DEGRADATION_RANGES: dict[str, tuple[float, float]] = {
+    "NMC": (0.08, 0.15),   # NMC: e.g. Tesla Powerwall, BYD HVM
+    "LFP": (0.03, 0.06),   # LFP: e.g. Sungrow SBR, BYD LVL
+}
+
+CHEMISTRY_DEGRADATION_DEFAULTS: dict[str, float] = {
+    "NMC": 0.12,
+    "LFP": 0.05,
+}
+
+CHEMISTRY_RATED_CYCLES: dict[str, int] = {
+    "NMC": 6000,
+    "LFP": 10000,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -48,9 +68,44 @@ class BatteryConfig:
     max_discharge_kw: float      # Maximum AC discharge power
     roundtrip_efficiency: float = 0.90   # End-to-end round-trip
     min_soc_fraction: float = 0.10       # Reserve (fraction of capacity)
+    chemistry: str = "NMC"
+    # Battery cell chemistry — controls validation of degradation_cost_per_kwh
+    # and rated_cycles defaults.  Supported values: "NMC", "LFP".
+    #   NMC: e.g. Tesla Powerwall, BYD HVM  — higher degradation, fewer cycles
+    #   LFP: e.g. Sungrow SBR, BYD LVL     — lower degradation, more cycles
+    # If the installed system is LFP, set chemistry="LFP" and update
+    # degradation_cost_per_kwh and rated_cycles accordingly.
     degradation_cost_per_kwh: float = 0.12  # $/kWh throughput (for dispatch)
     rated_cycles: int = 6000    # Rated cycle life before replacement
     fixed_om_pct_capital: float = 0.025  # Fixed O&M as % of capital cost/year
+
+    def __post_init__(self) -> None:
+        """Validate that degradation_cost_per_kwh is consistent with chemistry."""
+        supported = set(CHEMISTRY_DEGRADATION_RANGES)
+        if self.chemistry not in supported:
+            warnings.warn(
+                f"BatteryConfig: unknown chemistry {self.chemistry!r}. "
+                f"Supported values: {sorted(supported)}. "
+                "Degradation cost will not be validated.",
+                UserWarning,
+                stacklevel=2,
+            )
+            return
+
+        lo, hi = CHEMISTRY_DEGRADATION_RANGES[self.chemistry]
+        if not (lo <= self.degradation_cost_per_kwh <= hi):
+            warnings.warn(
+                f"BatteryConfig: degradation_cost_per_kwh="
+                f"{self.degradation_cost_per_kwh} $/kWh is outside the "
+                f"expected range for {self.chemistry} chemistry "
+                f"({lo}–{hi} $/kWh). "
+                f"Recommended default for {self.chemistry}: "
+                f"{CHEMISTRY_DEGRADATION_DEFAULTS[self.chemistry]} $/kWh. "
+                "Update degradation_cost_per_kwh to match the installed "
+                "chemistry before reporting results.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     @property
     def min_soc_kwh(self) -> float:
@@ -86,6 +141,7 @@ class BatteryConfig:
             max_discharge_kw=10.0,
             roundtrip_efficiency=0.95,
             min_soc_fraction=0.10,  # Conservative
+            chemistry="NMC",
             degradation_cost_per_kwh=0.12,
             rated_cycles=6000,  # Conservative for NMC
             fixed_om_pct_capital=0.025,
@@ -124,6 +180,16 @@ class TariffConfig:
 
     # ---- Export (all scenarios) ----
     feed_in_tariff: float = 0.05     # $/kWh  (single export rate)
+
+    # ---- Wholesale plan variable margin (Amber-style plans only) ----
+    wholesale_margin_per_kwh: float = 0.006
+    # $/kWh added to the spot price on imports for the wholesale scenario.
+    # Represents network/metering charges passed through by the retailer on
+    # top of the raw wholesale spot price (e.g. Amber Electric network tariff
+    # component).  Applied to import only; exports settle at bare spot price.
+    # Typical range: $0.004–$0.010/kWh depending on DNSP and plan.
+    # Does NOT include the fixed subscription fee (modelled separately in
+    # SimulationConfig.wholesale_subscription_aud_per_year).
 
     # ---- Peak window definition ----
     peak_start_hour: int = 15        # inclusive (3 pm)
@@ -196,6 +262,13 @@ class SimulationConfig:
     # 5 kW is the standard Victorian residential limit; update to match
     # the actual DNSP export constraint for the connection being modelled.
     # Set to float('inf') to disable (not recommended for reporting).
+
+    import_limit_kw: float = 10.0
+    # Maximum power that can be imported from the grid at any instant (kW).
+    # Enforced as a hard per-interval cap on grid_import_kwh.
+    # 10 kW is a common residential limit; update to match the actual
+    # DNSP import constraint for the connection being modelled.
+    # Set to float('inf') to disable.
 
     # --- Wholesale plan fixed costs ---
     wholesale_subscription_aud_per_year: float = 396.0

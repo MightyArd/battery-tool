@@ -248,12 +248,12 @@ def run_simulation(
         # --- Tariff prices ---
         import_price = tariff.tou_import_price(ts) if config.scenario == "tou" else tariff.flat_import_rate
         export_price = tariff.feed_in_tariff
-        # Wholesale uses spot for revenue, but import cost is still retail
-        # (Amber customers pay spot + margin; retail approximated as spot here
-        # for simplicity — caller can override by adjusting tariff config)
+        # Wholesale: import settles at spot + retailer margin; export at bare spot.
+        # tariff.wholesale_margin_per_kwh captures network/metering charges
+        # passed through by plans like Amber Electric on top of the raw RRP.
         if config.scenario == "wholesale" and not np.isnan(spot):
-            import_price_effective = spot   # pay spot to buy
-            export_price_effective = spot   # receive spot to sell
+            import_price_effective = spot + tariff.wholesale_margin_per_kwh
+            export_price_effective = spot
         else:
             import_price_effective = import_price
             export_price_effective = export_price
@@ -328,6 +328,10 @@ def run_simulation(
         export_limit_kwh = config.export_limit_kw * dt
         pv_curtailed_kwh = max(0.0, grid_export_kwh - export_limit_kwh)
         grid_export_kwh = min(grid_export_kwh, export_limit_kwh)
+
+        # --- Import cap (DNSP limit) ---
+        import_limit_kwh = config.import_limit_kw * dt
+        grid_import_kwh = min(grid_import_kwh, import_limit_kwh)
 
         # --- Costs ---
         import_cost = grid_import_kwh * import_price_effective
@@ -422,9 +426,9 @@ def run_baseline(
         ev = ev_scheduler.get_ev_kwh(ts)
         total_load = non_ev + ev
 
-        # Pricing: wholesale baseline settles at spot; others use retail schedule
+        # Pricing: wholesale baseline settles at spot + margin; others use retail.
         if config.scenario == "wholesale" and not np.isnan(spot):
-            import_price = spot
+            import_price = spot + tariff.wholesale_margin_per_kwh
             export_price = spot
         elif config.scenario == "tou":
             import_price = tariff.tou_import_price(ts)
@@ -437,7 +441,9 @@ def run_baseline(
         grid_import = max(0.0, net)
         grid_export = max(0.0, -net)
 
-        # Apply the same export cap as the battery simulation
+        # Apply the same caps as the battery simulation
+        import_limit_kwh = config.import_limit_kw * config.dt_hours
+        grid_import = min(grid_import, import_limit_kwh)
         grid_export = min(grid_export, export_limit_kwh)
 
         results.append({

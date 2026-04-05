@@ -29,7 +29,10 @@ from typing import List, Optional
 
 import pandas as pd
 
-from battery_model.config import BatteryConfig, SimulationConfig, TariffConfig, VPPConfig
+from battery_model.config import (
+    BatteryConfig, SimulationConfig, TariffConfig, VPPConfig,
+    CHEMISTRY_DEGRADATION_DEFAULTS,
+)
 from battery_model.io import (
     load_interval_truth, load_typical_year, load_prices,
     INTERVAL_TRUTH_PATH, TYPICAL_YEAR_PATH, PRICES_5MIN_PATH,
@@ -67,7 +70,10 @@ def run_all_scenarios(
     output_dir: Path,
     write_detail: bool = True,
     export_limit_kw: float = 5.0,
+    import_limit_kw: float = 10.0,
     wholesale_subscription_aud: float = 396.0,
+    chemistry: str = "NMC",
+    degradation_cost_per_kwh: Optional[float] = None,
 ) -> pd.DataFrame:
     """Run all scenarios × all battery sizes and return the KPI summary."""
 
@@ -88,10 +94,18 @@ def run_all_scenarios(
         print(f"Battery: {cap_kwh} kWh  (cost: ${installed_cost or 'unknown'})")
         print(f"{'='*60}")
 
+        # Resolve degradation cost: explicit override → chemistry default.
+        deg_cost = (
+            degradation_cost_per_kwh
+            if degradation_cost_per_kwh is not None
+            else CHEMISTRY_DEGRADATION_DEFAULTS.get(chemistry, 0.12)
+        )
         batt = BatteryConfig(
             capacity_kwh=cap_kwh,
             max_charge_kw=cap_kwh / 2.0,
             max_discharge_kw=cap_kwh / 2.0,
+            chemistry=chemistry,
+            degradation_cost_per_kwh=deg_cost,
         )
 
         for scenario in SCENARIOS:
@@ -103,6 +117,7 @@ def run_all_scenarios(
                 tariff=tariff,
                 vpp=vpp_config,
                 export_limit_kw=export_limit_kw,
+                import_limit_kw=import_limit_kw,
                 wholesale_subscription_aud_per_year=wholesale_subscription_aud,
             )
 
@@ -234,11 +249,48 @@ def parse_args():
         ),
     )
     ap.add_argument(
+        "--import-limit", type=float, default=10.0,
+        help=(
+            "DNSP import cap in kW (default: 10.0). "
+            "This is the maximum power that can be imported from the grid at "
+            "any instant. Set to a very large number to disable."
+        ),
+    )
+    ap.add_argument(
         "--subscription-cost", type=float, default=396.0,
         help=(
             "Annual wholesale plan subscription fee in AUD (default: 396.0). "
             "Deducted from the wholesale scenario net benefit. "
             "Update to the current Amber Electric plan rate before reporting."
+        ),
+    )
+    ap.add_argument(
+        "--chemistry", choices=["NMC", "LFP"], default="NMC",
+        help=(
+            "Battery cell chemistry (default: NMC). "
+            "Controls the default degradation_cost_per_kwh used in dispatch "
+            "decisions and validates that the specified value is in range. "
+            "NMC (e.g. Tesla Powerwall, BYD HVM): default $0.12/kWh, 6000 cycles. "
+            "LFP (e.g. Sungrow SBR, BYD LVL): default $0.05/kWh, 10000 cycles."
+        ),
+    )
+    ap.add_argument(
+        "--degradation-cost", type=float, default=None,
+        help=(
+            "Degradation cost in $/kWh throughput (optional). "
+            "Overrides the chemistry-based default. "
+            "Used only as a dispatch threshold to prevent uneconomic cycling; "
+            "financial degradation is modelled separately as fixed O&M."
+        ),
+    )
+    ap.add_argument(
+        "--wholesale-margin", type=float, default=0.006,
+        help=(
+            "Per-kWh network/metering margin added to spot price on imports "
+            "for the wholesale scenario (default: 0.006 $/kWh). "
+            "Represents charges passed through by plans like Amber Electric "
+            "on top of the raw wholesale RRP. Applied to imports only; "
+            "exports settle at bare spot. Typical range: $0.004–$0.010/kWh."
         ),
     )
     return ap.parse_args()
@@ -281,6 +333,7 @@ def main():
         peak_rate=args.peak_rate,
         offpeak_rate=args.offpeak_rate,
         feed_in_tariff=args.fit,
+        wholesale_margin_per_kwh=args.wholesale_margin,
     )
 
     vpp_config = VPPConfig()
@@ -298,7 +351,10 @@ def main():
         output_dir=RESULTS_DIR,
         write_detail=not args.no_detail,
         export_limit_kw=args.export_limit,
+        import_limit_kw=args.import_limit,
         wholesale_subscription_aud=args.subscription_cost,
+        chemistry=args.chemistry,
+        degradation_cost_per_kwh=args.degradation_cost,
     )
 
     print(f"\n\nResults written to {RESULTS_DIR}/")

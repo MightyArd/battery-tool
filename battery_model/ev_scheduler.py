@@ -250,14 +250,13 @@ class FullySchedulableEV(EVScheduler):
     """Treats EV as a fully deferrable load, minimising energy cost.
 
     Behaviour:
-    - Daily EV demand is placed in the cheapest intervals by spot price.
+    - Daily EV demand is placed in the cheapest intervals by *forecast* price.
+    - If a PriceForecast is provided (recommended), the scheduler uses
+      time-of-day seasonal mean + AR(1) residual forecasts for each day,
+      matching the causal discipline of MPCArbitrageEngine.  Without a
+      forecast the scheduler falls back to overnight preference (midnight–6am).
     - The EV is assumed to be connected and available all day (e.g.
       WFH or workplace charging scenario).
-    - ev_required_kwh_per_day is the average daily demand; if not provided,
-      it is derived from the ev_kwh column of the input data.
-
-    This is used for the Wholesale/Amber scenario where the energy
-    manager has full visibility of 5-minute prices.
 
     Note: A future enhancement would use interval-level availability data
     (when the vehicle is physically connected).  Current implementation
@@ -269,17 +268,19 @@ class FullySchedulableEV(EVScheduler):
         data: pd.DataFrame,
         ev_max_kw: float = 7.4,
         dt_hours: float = 1 / 12,
+        price_forecast=None,   # PriceForecast instance (from strategies.py)
     ):
         self._ev_max_kwh = ev_max_kw * dt_hours
-        self._lookup = self._build_lookup(data)
+        self._lookup = self._build_lookup(data, price_forecast)
 
-    def _build_lookup(self, data: pd.DataFrame) -> Dict[pd.Timestamp, float]:
+    def _build_lookup(
+        self,
+        data: pd.DataFrame,
+        price_forecast=None,
+    ) -> Dict[pd.Timestamp, float]:
         df = data.copy()
         df["timestamp"] = pd.to_datetime(df["timestamp"])
         df["date"] = df["timestamp"].dt.date
-
-        # Spot price column may be named spot_price_kwh
-        price_col = "spot_price_kwh" if "spot_price_kwh" in df.columns else None
 
         ev_max = self._ev_max_kwh
         result_rows = []
@@ -293,13 +294,22 @@ class FullySchedulableEV(EVScheduler):
                 result_rows.append(day[["timestamp", "ev_sched"]])
                 continue
 
-            if price_col is not None and price_col in day.columns:
-                # Cheapest intervals first
-                day = day.sort_values(price_col)
+            # --- Sort order: forecast prices preferred over actuals ---
+            if price_forecast is not None:
+                # Use causal day-ahead forecast; same model as MPCArbitrageEngine.
+                day_forecast = price_forecast.predict(date)
+                if not day_forecast.empty:
+                    forecast_dict = day_forecast.to_dict()
+                    day["_sort_price"] = day["timestamp"].map(forecast_dict)
+                    day = day.sort_values("_sort_price", na_position="last")
+                else:
+                    # No forecast for this date (edge case): fall back to overnight.
+                    day["_overnight"] = day["timestamp"].dt.hour < 6
+                    day = day.sort_values("_overnight", ascending=False)
             else:
-                # No price data: fall back to overnight preference (midnight–6am)
-                day["overnight"] = day["timestamp"].dt.hour < 6
-                day = day.sort_values("overnight", ascending=False)
+                # No forecast supplied: prefer overnight hours (midnight–6am).
+                day["_overnight"] = day["timestamp"].dt.hour < 6
+                day = day.sort_values("_overnight", ascending=False)
 
             remaining = daily_ev_demand
             alloc = np.zeros(len(day))
@@ -424,7 +434,18 @@ def build_ev_scheduler(
         return OffPeakTariffEV(data, tariff, ev_max_kw=ev_max_kw, dt_hours=dt_hours)
 
     elif s == "wholesale":
-        return FullySchedulableEV(data, ev_max_kw=ev_max_kw, dt_hours=dt_hours)
+        # Build a price forecast from the dataset so the EV scheduler uses
+        # causal day-ahead prices, consistent with MPCArbitrageEngine.
+        price_forecast = None
+        if "spot_price_kwh" in data.columns:
+            from .strategies import PriceForecast
+            price_series = data.set_index("timestamp")["spot_price_kwh"].dropna()
+            if not price_series.empty:
+                price_forecast = PriceForecast(price_series)
+        return FullySchedulableEV(
+            data, ev_max_kw=ev_max_kw, dt_hours=dt_hours,
+            price_forecast=price_forecast,
+        )
 
     elif s == "vpp":
         if event_timestamps is None:

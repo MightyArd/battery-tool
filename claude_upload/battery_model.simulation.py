@@ -329,6 +329,10 @@ def run_simulation(
         pv_curtailed_kwh = max(0.0, grid_export_kwh - export_limit_kwh)
         grid_export_kwh = min(grid_export_kwh, export_limit_kwh)
 
+        # --- Import cap (DNSP limit) ---
+        import_limit_kwh = config.import_limit_kw * dt
+        grid_import_kwh = min(grid_import_kwh, import_limit_kwh)
+
         # --- Costs ---
         import_cost = grid_import_kwh * import_price_effective
         export_revenue = grid_export_kwh * export_price_effective
@@ -437,7 +441,9 @@ def run_baseline(
         grid_import = max(0.0, net)
         grid_export = max(0.0, -net)
 
-        # Apply the same export cap as the battery simulation
+        # Apply the same caps as the battery simulation
+        import_limit_kwh = config.import_limit_kw * config.dt_hours
+        grid_import = min(grid_import, import_limit_kwh)
         grid_export = min(grid_export, export_limit_kwh)
 
         results.append({

@@ -1,8 +1,49 @@
 # .gitignore
+
+# Virtual environments
 .venv/
+venv/
+
+# Python cache
 __pycache__/
 *.pyc
+*.pyo
+
+# Large data caches (AEMO/NEM downloads)
+aemo_data/
+nemosis_cache/
+nemseer_cache/
 data/aemo_cache/
-data/*.parquet
-results/
+scripts/NEM_data/
+scripts/Archive/
+
+# Data files — exclude raw CSVs and most parquets
+data/*.csv
+data/diagnose_*/
+
+# Exclude large/intermediate parquets but keep the ones needed to run the app
 *.parquet
+!data/interval_truth_5min.parquet
+!data/typical_year_5min.parquet
+!data/forecast_prices_5min_VIC1_2021-2023.parquet
+!data/prices_vic1_trading_5min_20200101_20251130.parquet
+data/historical/
+data/checkpoints/
+data/Archive/
+data/Modified/
+data/Originals/
+
+# Results
+results/
+
+# Local app settings (contains machine-specific absolute paths)
+.battery_settings.json
+
+# Claude project mirror (not needed in repo)
+claude_upload/
+
+# Misc
+desktop.ini
+all_files.txt
+daily_summary.csv
+*.bat

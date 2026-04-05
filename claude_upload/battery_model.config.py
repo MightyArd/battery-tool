@@ -185,6 +185,13 @@ class SimulationConfig:
     # the actual DNSP export constraint for the connection being modelled.
     # Set to float('inf') to disable (not recommended for reporting).
 
+    import_limit_kw: float = 10.0
+    # Maximum power that can be imported from the grid at any instant (kW).
+    # Enforced as a hard per-interval cap on grid_import_kwh.
+    # 10 kW is a common residential limit; update to match the actual
+    # DNSP import constraint for the connection being modelled.
+    # Set to float('inf') to disable.
+
     # --- Wholesale plan fixed costs ---
     wholesale_subscription_aud_per_year: float = 396.0
     # Annual fixed fee for a wholesale-exposure plan such as Amber Electric.

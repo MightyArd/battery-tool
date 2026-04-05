@@ -67,6 +67,7 @@ def run_all_scenarios(
     output_dir: Path,
     write_detail: bool = True,
     export_limit_kw: float = 5.0,
+    import_limit_kw: float = 10.0,
     wholesale_subscription_aud: float = 396.0,
 ) -> pd.DataFrame:
     """Run all scenarios × all battery sizes and return the KPI summary."""
@@ -103,6 +104,7 @@ def run_all_scenarios(
                 tariff=tariff,
                 vpp=vpp_config,
                 export_limit_kw=export_limit_kw,
+                import_limit_kw=import_limit_kw,
                 wholesale_subscription_aud_per_year=wholesale_subscription_aud,
             )
 
@@ -234,6 +236,14 @@ def parse_args():
         ),
     )
     ap.add_argument(
+        "--import-limit", type=float, default=10.0,
+        help=(
+            "DNSP import cap in kW (default: 10.0). "
+            "This is the maximum power that can be imported from the grid at "
+            "any instant. Set to a very large number to disable."
+        ),
+    )
+    ap.add_argument(
         "--subscription-cost", type=float, default=396.0,
         help=(
             "Annual wholesale plan subscription fee in AUD (default: 396.0). "
@@ -298,6 +308,7 @@ def main():
         output_dir=RESULTS_DIR,
         write_detail=not args.no_detail,
         export_limit_kw=args.export_limit,
+        import_limit_kw=args.import_limit,
         wholesale_subscription_aud=args.subscription_cost,
     )
 

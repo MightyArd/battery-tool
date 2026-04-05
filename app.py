@@ -57,12 +57,14 @@ SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".batte
 _PERSISTED_KEYS = [
     "data_source", "data_dir", "parquet_choice", "parquet_file",
     "solar_file", "jemena_imp_file", "jemena_exp_file", "ev_file", "hist_file",
-    "capacity", "charge_rate", "discharge_rate", "min_soc", "max_soc",
+    "capacity", "charge_rate", "discharge_rate", "grid_export_limit", "min_soc", "max_soc",
     "initial_soc", "efficiency", "degrad_cost", "installed_cost",
     "flat_rate", "export_rate", "peak_export_rate", "offpeak_export_rate", "daily_supply", "peak_rate", "offpeak_rate",
     "peak_start", "peak_end", "strategy", "vpp_events",
     "ev_enabled", "ev_daily_kwh", "ev_charge_rate_kw", "ev_window",
     "analysis_years", "discount_rate", "elec_escalation", "degradation_pa", "residual_pct",
+    "use_actual_prices", "prices_file",
+    "free_start", "free_end", "export_start", "export_end", "bonus_start", "bonus_end", "bonus_import_amount",
 ]
 
 # ─────────────────────────────────────────────────────────────────────
@@ -331,6 +333,7 @@ class BatteryConfig:
     initial_soc_pct: float = 10.0
     charge_rate_kw: float = 5.0
     discharge_rate_kw: float = 5.0
+    grid_export_limit_kw: float = 5.0
     round_trip_efficiency: float = 0.90
     installed_cost_aud: float = 10000.0
     degradation_cost_per_kwh: float = DEFAULT_DEGRAD_COST
@@ -360,6 +363,13 @@ class TariffConfig:
     daily_supply: float = DEFAULT_DAILY_SUPPLY
     peak_start_hour: int = 15
     peak_end_hour: int = 21
+    free_start_hour: int = 11  # ZeroHero free import window start
+    free_end_hour: int = 14    # ZeroHero free import window end
+    export_start_hour: int = 18  # ZeroHero export window start
+    export_end_hour: int = 20    # ZeroHero export window end
+    bonus_start_hour: int = 18   # ZeroHero bonus non-import window start
+    bonus_end_hour: int = 20     # ZeroHero bonus non-import window end
+    bonus_import_amount: float = 1.0  # ZeroHero bonus amount per day for no import
 
     def is_peak(self, hour: int, dow: int) -> bool:
         if dow >= 5:  # weekend
@@ -373,8 +383,8 @@ class TariffConfig:
         if scenario == "tou":
             return self.peak_rate if self.is_peak(hour, dow) else self.offpeak_rate
         if scenario == "zerohero":
-            # GloBird ZeroHero: electricity is free 11:00–14:00 (solar sponge window)
-            return 0.0 if 11 <= hour < 14 else self.flat_rate
+            # GloBird ZeroHero: electricity is free during free window
+            return 0.0 if self.free_start_hour <= hour < self.free_end_hour else self.flat_rate
         return self.flat_rate
 
 
@@ -553,12 +563,12 @@ def _vpp_strategy(ctx):
 
 
 def _zerohero_strategy(ctx):
-    """Globird Energy ZeroHero: charge 11-14, export 18-20, discharge to serve load.
+    """Globird Energy ZeroHero: charge during free window, export during export window, discharge to serve load.
     
     Rules:
     - Absorb PV surplus preferentially (any time).
-    - Charge to maximum capacity between 11:00-14:00 (solar peak hours).
-    - Export at maximum rate (5 kW) between 18:00-20:00.
+    - Charge to maximum capacity during free import window.
+    - Export at maximum rate during export window.
     - Otherwise: only discharge to serve household load (do not import from grid).
     """
     pv, load, soc = ctx["pv"], ctx["load"], ctx["soc"]
@@ -566,17 +576,17 @@ def _zerohero_strategy(ctx):
     hour, dow = ctx["hour"], ctx["dow"]
     net = pv - load
 
-    # Priority 1: Charge at maximum rate during solar peak window (11:00-14:00).
+    # Priority 1: Charge at maximum rate during free import window.
     # Must come before PV-surplus check so the battery fills at max rate (not just
-    # surplus rate), ensuring it is full before the evening export window.
-    if 11 <= hour < 14:
+    # surplus rate), ensuring it is full before the export window.
+    if tariff.free_start_hour <= hour < tariff.free_end_hour:
         headroom_kw = max(0.0, cfg.max_soc_kwh - soc) / dt
         return min(headroom_kw, cfg.charge_rate_kw)
 
-    # Priority 2: Export at maximum rate during peak export window (18:00-20:00).
-    if 18 <= hour < 20:
+    # Priority 2: Export at maximum rate during export window.
+    if tariff.export_start_hour <= hour < tariff.export_end_hour:
         available_kw = max(0.0, soc - cfg.min_soc_kwh) / dt
-        return -min(available_kw, 5.0, cfg.discharge_rate_kw)
+        return -min(available_kw, cfg.discharge_rate_kw)
 
     # Priority 3: Absorb any PV surplus outside the above windows.
     if net > 0:
@@ -724,6 +734,7 @@ def run_simulation(df, battery: BatteryConfig, tariff: TariffConfig,
     grid_import = np.zeros(n)
     grid_export = np.zeros(n)
     import_price_arr = np.zeros(n)
+    export_price_arr = np.zeros(n)
     spot_arr = np.full(n, float("nan"))
     vpp_ev_arr = np.zeros(n, dtype=bool)
 
@@ -765,9 +776,9 @@ def run_simulation(df, battery: BatteryConfig, tariff: TariffConfig,
                                         "flat")
         spot_val = spot_series.get(ts, float("nan")) if has_spot else float("nan")
         eff_import = spot_val if is_wholesale and not np.isnan(spot_val) else imp_price
-        eff_export = spot_val if is_wholesale and not np.isnan(spot_val) else tariff.export_rate_by_time(hour, dow)
-        if strategy_name == "ZeroHero" and 18 <= hour < 20:
-            eff_export = 0.15
+        eff_export = spot_val if is_wholesale and not np.isnan(spot_val) else tariff.offpeak_export_rate
+        if strategy_name == "ZeroHero" and tariff.export_start_hour <= hour < tariff.export_end_hour:
+            eff_export = tariff.peak_export_rate
 
         ctx = {
             "pv": pv, "load": load, "soc": current_soc,
@@ -801,6 +812,15 @@ def run_simulation(df, battery: BatteryConfig, tariff: TariffConfig,
         else:
             bc = cc = bd = dd = 0.0
 
+        # Apply grid export cap: reduce battery discharge first, then curtail PV.
+        export_limit_kwh = battery.grid_export_limit_kw * dt
+        net_export_kwh = max(0.0, pv + dd - load - cc)
+        if net_export_kwh > export_limit_kwh:
+            excess = net_export_kwh - export_limit_kwh
+            reduce_dd = min(dd, excess)
+            dd = max(0.0, dd - reduce_dd)
+            bd = dd / eta if dd > 1e-9 else 0.0
+
         batt_charge[i] = bc
         batt_discharge[i] = bd
         charge_consumed[i] = cc
@@ -811,8 +831,9 @@ def run_simulation(df, battery: BatteryConfig, tariff: TariffConfig,
 
         net_demand = load + cc - pv - dd
         grid_import[i] = max(0.0, net_demand)
-        grid_export[i] = max(0.0, -net_demand)
+        grid_export[i] = min(max(0.0, -net_demand), export_limit_kwh)
         import_price_arr[i] = eff_import
+        export_price_arr[i] = eff_export
         spot_arr[i] = spot_val
         vpp_ev_arr[i] = ts in vpp_event_ts
 
@@ -857,20 +878,21 @@ def run_simulation(df, battery: BatteryConfig, tariff: TariffConfig,
 
     # Effective import price: use spot array where available, else tariff.
     # For ZeroHero the baseline household is also on that plan, so their
-    # 11:00–14:00 imports are free too — compute per-interval.
+    # free window imports are free too — compute per-interval.
     if strategy_name == "ZeroHero":
-        _free_window = (hour_vals >= 11) & (hour_vals < 14)
+        _free_window = (hour_vals >= tariff.free_start_hour) & (hour_vals < tariff.free_end_hour)
         _bl_price_arr = np.where(_free_window, 0.0, tariff.flat_rate)
         bl_imp_cost = float((baseline_import * _bl_price_arr).sum())
+        _export_window = (hour_vals >= tariff.export_start_hour) & (hour_vals < tariff.export_end_hour)
+        _bl_exp_rate = np.where(_export_window, tariff.peak_export_rate, tariff.offpeak_export_rate)
+        bl_exp_rev = float((baseline_export * _bl_exp_rate).sum())
     else:
         bl_imp_cost = bl_imp * tariff.flat_rate
-    bl_exp_rev  = bl_exp * tariff.export_rate
+        bl_exp_rev  = bl_exp * tariff.export_rate
     baseline_net_cost = bl_imp_cost - bl_exp_rev + n_days * tariff.daily_supply
 
     bt_imp_cost = float((grid_import * import_price_arr).sum())
-    bt_exp_rev  = float((grid_export * (
-        spot_arr if is_wholesale else np.full(n, tariff.export_rate)
-    )).sum())
+    bt_exp_rev  = float((grid_export * export_price_arr).sum())
     # Clamp NaN contributions
     if np.isnan(bt_imp_cost): bt_imp_cost = float((grid_import * tariff.flat_rate).sum())
     if np.isnan(bt_exp_rev):  bt_exp_rev  = float(grid_export.sum() * tariff.export_rate)
@@ -890,7 +912,7 @@ def run_simulation(df, battery: BatteryConfig, tariff: TariffConfig,
     bl_peak_spend = bl_peak_import * tariff.peak_rate
     bl_offpeak_spend = bl_offpeak_import * tariff.offpeak_rate
     bl_daily_charge = n_days * tariff.daily_supply
-    bl_feedin_revenue = bl_exp * tariff.export_rate
+    bl_feedin_revenue = bl_exp_rev
 
     # Battery scenario financial breakdown
     bt_peak_import = float(grid_import[is_peak].sum())
@@ -909,17 +931,17 @@ def run_simulation(df, battery: BatteryConfig, tariff: TariffConfig,
     VPP_PAYMENT = 0.50  # $/kWh dispatched in events
     vpp_rev = float((discharge_delivered[vpp_ev_arr] * VPP_PAYMENT).sum()) if is_vpp else 0.0
 
-    # ZeroHero bonus: $1 per day with no import during 18-20
+    # ZeroHero bonus: $1 per day with no import during bonus window
     if strategy_name == "ZeroHero":
         df_temp = pd.DataFrame({
             'date': pd.to_datetime(ts_vals).date,
             'hour': hour_vals,
             'grid_import': grid_import
         })
-        peak_window = df_temp[(df_temp['hour'] >= 18) & (df_temp['hour'] < 20)]
-        daily_peak_import = peak_window.groupby('date')['grid_import'].sum()
-        days_with_bonus = (daily_peak_import == 0).sum()
-        zerohero_bonus = days_with_bonus * 1.0  # $1 per day
+        bonus_window = df_temp[(df_temp['hour'] >= tariff.bonus_start_hour) & (df_temp['hour'] < tariff.bonus_end_hour)]
+        daily_bonus_import = bonus_window.groupby('date')['grid_import'].sum()
+        days_with_bonus = (daily_bonus_import == 0).sum()
+        zerohero_bonus = days_with_bonus * tariff.bonus_import_amount  # configurable bonus per day
         vpp_rev += zerohero_bonus
 
     # Fixed O&M cost (NREL approach: degradation as 2.5% of capital per year)
@@ -1073,8 +1095,8 @@ def plot_energy_profile(result: SimResult, start_date, end_date):
 
     fig = make_subplots(
         rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.06,
-        subplot_titles=("Energy Flows (kWh per interval)",
-                        "Grid Import / Export", "Battery State of Charge"),
+        subplot_titles=("Energy Flows (kW)",
+                        "Grid Import / Export (kW)", "Battery State of Charge (kWh)"),
         row_heights=[0.4, 0.3, 0.3],
     )
     fig.add_trace(go.Scatter(
@@ -1090,15 +1112,15 @@ def plot_energy_profile(result: SimResult, start_date, end_date):
             line=dict(color=COLOURS["ev"], width=1, dash="dot")), row=1, col=1)
 
     fig.add_trace(go.Scatter(
-        x=ts[mask], y=result.grid_import_kwh[mask], name="Grid Import (w/ battery)",
+        x=ts[mask], y=result.grid_import_kwh[mask] * 12, name="Grid Import (w/ battery)",
         line=dict(color=COLOURS["import"], width=1), fill="tozeroy",
         fillcolor="rgba(239,68,68,0.12)"), row=2, col=1)
     fig.add_trace(go.Scatter(
-        x=ts[mask], y=-result.grid_export_kwh[mask], name="Grid Export (w/ battery)",
+        x=ts[mask], y=-result.grid_export_kwh[mask] * 12, name="Grid Export (w/ battery)",
         line=dict(color=COLOURS["export"], width=1), fill="tozeroy",
         fillcolor="rgba(16,185,129,0.12)"), row=2, col=1)
     fig.add_trace(go.Scatter(
-        x=ts[mask], y=result.baseline_import_kwh[mask], name="Baseline Import",
+        x=ts[mask], y=result.baseline_import_kwh[mask] * 12, name="Baseline Import",
         line=dict(color=COLOURS["baseline"], width=1, dash="dash")), row=2, col=1)
 
     # VPP event shading
@@ -1117,8 +1139,9 @@ def plot_energy_profile(result: SimResult, start_date, end_date):
     fig.update_layout(height=750, template="plotly_white",
                       legend=dict(orientation="h", y=-0.08),
                       margin=dict(t=40, b=60))
-    for row in (1, 2, 3):
-        fig.update_yaxes(title_text="kWh", row=row, col=1)
+    fig.update_yaxes(title_text="kW", row=1, col=1)
+    fig.update_yaxes(title_text="kW", row=2, col=1)
+    fig.update_yaxes(title_text="kWh", row=3, col=1)
     return fig
 
 
@@ -1275,6 +1298,8 @@ def main():
         st.session_state.charge_rate = 5.0
     if "discharge_rate" not in st.session_state:
         st.session_state.discharge_rate = 5.0
+    if "grid_export_limit" not in st.session_state:
+        st.session_state.grid_export_limit = 5.0
     if "min_soc" not in st.session_state:
         st.session_state.min_soc = 10
     if "max_soc" not in st.session_state:
@@ -1305,6 +1330,20 @@ def main():
         st.session_state.peak_start = 15
     if "peak_end" not in st.session_state:
         st.session_state.peak_end = 21
+    if "free_start" not in st.session_state:
+        st.session_state.free_start = 11
+    if "free_end" not in st.session_state:
+        st.session_state.free_end = 14
+    if "export_start" not in st.session_state:
+        st.session_state.export_start = 18
+    if "export_end" not in st.session_state:
+        st.session_state.export_end = 20
+    if "bonus_start" not in st.session_state:
+        st.session_state.bonus_start = 18
+    if "bonus_end" not in st.session_state:
+        st.session_state.bonus_end = 20
+    if "bonus_import_amount" not in st.session_state:
+        st.session_state.bonus_import_amount = 1.0
     if "strategy" not in st.session_state:
         st.session_state.strategy = "Passive"
     if "vpp_events" not in st.session_state:
@@ -1327,6 +1366,10 @@ def main():
         st.session_state.degradation_pa = 2.0
     if "residual_pct" not in st.session_state:
         st.session_state.residual_pct = 0.0
+    if "use_actual_prices" not in st.session_state:
+        st.session_state.use_actual_prices = True
+    if "prices_file" not in st.session_state:
+        st.session_state.prices_file = "prices_vic1_trading_5min_20200101_20251130.parquet"
 
     with st.sidebar:
 
@@ -1364,30 +1407,74 @@ def main():
                                   value=st.session_state.hist_file,
                                   key="hist_file")
 
+        with st.expander("⚡ Spot Prices (Wholesale)", expanded=True):
+            use_actual_prices = st.checkbox(
+                "Use actual NEM 5-min spot prices",
+                value=st.session_state.use_actual_prices,
+                key="use_actual_prices",
+                help=(
+                    "Overlay real NEM dispatch prices from a separate parquet file. "
+                    "Strongly recommended for the Wholesale (Amber-style) strategy. "
+                    "The typical-year dataset uses slot-averaged prices that suppress "
+                    "spikes and understate arbitrage value by ~3–5×."
+                ),
+            )
+            prices_file = st.text_input(
+                "Prices filename",
+                value=st.session_state.prices_file,
+                key="prices_file",
+                disabled=not use_actual_prices,
+                help="Parquet file in the data directory. Must contain columns: timestamp, spot_price_kwh.",
+            )
+
         # ── Battery ───────────────────────────────────────────────
-        st.header("⚙️ Battery")
-        capacity       = st.slider("Capacity (kWh)", 3.0, 60.0, value=st.session_state.capacity, step=0.5, key="capacity")
-        charge_rate    = st.slider("Max Charge Rate (kW)", 1.0, 30.0,
-                                   value=st.session_state.charge_rate, step=0.5, key="charge_rate")
-        discharge_rate = st.slider("Max Discharge Rate (kW)", 1.0, 30.0,
-                                   value=st.session_state.discharge_rate, step=0.5, key="discharge_rate")
-        min_soc        = st.slider("Min SoC (%)", 0, 30, value=st.session_state.min_soc, step=5, key="min_soc")
-        max_soc        = st.slider("Max SoC (%)", 70, 100, value=st.session_state.max_soc, step=5, key="max_soc")
-        initial_soc    = st.slider("Initial SoC (%)", 0, 100, value=st.session_state.initial_soc, step=5, key="initial_soc")
-        efficiency     = st.slider("Round-trip Efficiency (%)", 70, 98, value=st.session_state.efficiency, step=1, key="efficiency") / 100.0
-        degrad_cost    = st.number_input(
-            "Degradation cost ($/kWh throughput)", 0.00, 0.30,
-            value=st.session_state.degrad_cost, step=0.01, format="%.2f",
-            help="Amortised cost of capacity fade per kWh cycled.",
-            key="degrad_cost")
+        with st.expander("⚙️ Battery Settings", expanded=True):
+            st.header("⚙️ Battery")
+            capacity       = st.slider("Capacity (kWh)", 3.0, 60.0, value=st.session_state.capacity, step=0.5, key="capacity")
+            charge_rate    = st.slider("Max Charge Rate (kW)", 1.0, 30.0,
+                                       value=st.session_state.charge_rate, step=0.5, key="charge_rate")
+            discharge_rate = st.slider("Max Battery Discharge Rate (kW)", 1.0, 30.0,
+                                       value=st.session_state.discharge_rate, step=0.5, key="discharge_rate",
+                                       help="Maximum power the battery can discharge (hardware limit).")
+            grid_export_limit = st.slider("Grid Export Limit (kW)", 0.0, 30.0,
+                                          value=st.session_state.grid_export_limit, step=0.5,
+                                          key="grid_export_limit",
+                                          help="Maximum power that can be exported to the grid (DNSP connection limit). "
+                                               "Set lower than the battery discharge rate to serve internal load while exporting.")
+            min_soc        = st.slider("Min SoC (%)", 0, 30, value=st.session_state.min_soc, step=5, key="min_soc")
+            max_soc        = st.slider("Max SoC (%)", 70, 100, value=st.session_state.max_soc, step=5, key="max_soc")
+            initial_soc    = st.slider("Initial SoC (%)", 0, 100, value=st.session_state.initial_soc, step=5, key="initial_soc")
+            efficiency     = st.slider("Round-trip Efficiency (%)", 70, 98, value=st.session_state.efficiency, step=1, key="efficiency") / 100.0
+            degrad_cost    = st.number_input(
+                "Degradation cost ($/kWh throughput)", 0.00, 0.30,
+                value=st.session_state.degrad_cost, step=0.01, format="%.2f",
+                help="Amortised cost of capacity fade per kWh cycled.",
+                key="degrad_cost")
+
+        # ── Strategy ──────────────────────────────────────────────
+        st.header("📋 Strategy")
+        strategy = st.selectbox(
+            "Strategy", list(STRATEGIES.keys()),
+            index=list(STRATEGIES.keys()).index(st.session_state.strategy) if st.session_state.strategy in STRATEGIES else 0,
+            help=(
+                "Passive: factory firmware rules — baseline.\n"
+                "PV Buffer: maximise solar self-consumption.\n"
+                "ToU Optimised: minimise bill using tariff schedule.\n"
+                "Wholesale: arbitrage against 5-min spot prices.\n"
+                "VPP: ToU base + external dispatch events.\n"
+                "ZeroHero: Charge during free window, export during export window, off-peak charge."
+            ),
+            key="strategy"
+        )
 
         # ── Tariff & Costs ────────────────────────────────────────
-        st.header("💰 Tariff & Costs")
-        installed_cost = st.number_input("Installed Cost ($)", 2000, 50000, value=st.session_state.installed_cost, step=500, key="installed_cost")
-        flat_rate   = st.number_input("Flat Import Rate ($/kWh)", 0.10, 0.60,
-                                      value=st.session_state.flat_rate, step=0.01, format="%.2f", key="flat_rate")
-        daily_supply = st.number_input("Daily Supply Charge ($/day)", 0.00, 3.00,
-                                       value=st.session_state.daily_supply, step=0.05, format="%.2f", key="daily_supply")
+        with st.expander("💰 Tariff & Costs", expanded=True):
+            st.header("💰 Tariff & Costs")
+            installed_cost = st.number_input("Installed Cost ($)", 2000, 50000, value=st.session_state.installed_cost, step=500, key="installed_cost")
+            flat_rate   = st.number_input("Flat Import Rate ($/kWh)", 0.10, 0.60,
+                                          value=st.session_state.flat_rate, step=0.01, format="%.2f", key="flat_rate")
+            daily_supply = st.number_input("Daily Supply Charge ($/day)", 0.00, 3.00,
+                                           value=st.session_state.daily_supply, step=0.05, format="%.2f", key="daily_supply")
         with st.expander("⏰ ToU / Peak Settings", expanded=False):
             st.caption("Used by ToU Optimised, VPP, and Wholesale strategies.")
             peak_rate    = st.number_input("Peak Rate ($/kWh)", 0.10, 1.00,
@@ -1401,79 +1488,76 @@ def main():
             peak_start   = st.number_input("Peak start (hour, 24h)", 0, 23, value=st.session_state.peak_start, key="peak_start")
             peak_end     = st.number_input("Peak end (hour, 24h)", 1, 24, value=st.session_state.peak_end, key="peak_end")
 
-        # ── Strategy ──────────────────────────────────────────────
-        st.header("📋 Strategy")
-        strategy = st.selectbox(
-            "Strategy", list(STRATEGIES.keys()),
-            index=list(STRATEGIES.keys()).index(st.session_state.strategy) if st.session_state.strategy in STRATEGIES else 0,
-            help=(
-                "Passive: factory firmware rules — baseline.\n"
-                "PV Buffer: maximise solar self-consumption.\n"
-                "ToU Optimised: minimise bill using tariff schedule.\n"
-                "Wholesale: arbitrage against 5-min spot prices.\n"
-                "VPP: ToU base + external dispatch events.\n"
-                "ZeroHero: Charge 11-14, export 18-20, off-peak charge."
-            ),
-            key="strategy"
-        )
 
         with st.expander("🏭 VPP Settings", expanded=False):
             st.caption("Only affects the VPP strategy.")
             vpp_events = st.slider("Events per year", 0, 60, value=st.session_state.vpp_events, step=5, key="vpp_events")
 
+        with st.expander("🔋 ZeroHero Settings", expanded=False):
+            st.caption("Specific to ZeroHero strategy.")
+            free_start = st.number_input("Free power start (hour, 24h)", 0, 23, value=st.session_state.free_start, key="free_start")
+            free_end = st.number_input("Free power end (hour, 24h)", 1, 24, value=st.session_state.free_end, key="free_end")
+            export_start = st.number_input("Export peak start (hour, 24h)", 0, 23, value=st.session_state.export_start, key="export_start")
+            export_end = st.number_input("Export peak end (hour, 24h)", 1, 24, value=st.session_state.export_end, key="export_end")
+            bonus_start = st.number_input("Bonus non-import start (hour, 24h)", 0, 23, value=st.session_state.bonus_start, key="bonus_start")
+            bonus_end = st.number_input("Bonus non-import end (hour, 24h)", 1, 24, value=st.session_state.bonus_end, key="bonus_end")
+            bonus_import_amount = st.number_input("Bonus import amount ($/day)", 0.0, 10.0, value=st.session_state.bonus_import_amount, step=0.1, key="bonus_import_amount")
+
+
         # ── EV Load ───────────────────────────────────────────────
-        st.header("🚗 EV Load")
-        ev_enabled = st.checkbox(
-            "Add synthetic EV load",
-            value=st.session_state.ev_enabled,
-            help=(
-                "Overlay a synthetic electric vehicle charging profile on top of "
-                "the household load in the dataset. Use this when your data does "
-                "not already contain EV charging, or to model a new EV addition."
-            ),
-            key="ev_enabled",
-        )
-        if ev_enabled:
-            ev_daily_kwh = st.slider(
-                "Daily charge requirement (kWh/day)", 2.0, 30.0, value=st.session_state.ev_daily_kwh, step=0.5,
+        with st.expander("🚗 EV Load", expanded=False):
+            ev_enabled = st.checkbox(
+                "Add synthetic EV load",
+                value=st.session_state.ev_enabled,
                 help=(
-                    "Energy needed per day. Typical Australian EV: ~40–50 km/day "
-                    "at ~16 kWh/100 km ≈ 7–8 kWh/day. Long-range or high-km "
-                    "drivers may need 12–20 kWh/day."
+                    "Overlay a synthetic electric vehicle charging profile on top of "
+                    "the household load in the dataset. Use this when your data does "
+                    "not already contain EV charging, or to model a new EV addition."
                 ),
-                key="ev_daily_kwh",
+                key="ev_enabled",
             )
-            ev_charge_rate_kw = st.slider(
-                "Max charge rate (kW)", 1.4, 22.0, value=st.session_state.ev_charge_rate_kw, step=0.2,
-                help=(
-                    "Home charger power limit. "
-                    "1.4 kW = 10A slow; 7.2 kW = 32A single-phase (most common); "
-                    "22 kW = 32A three-phase."
-                ),
-                key="ev_charge_rate_kw",
-            )
-            ev_window_options = [
-                "Overnight (10 pm – 6 am)",
-                "Solar hours (9 am – 4 pm)",
-                "Off-peak shoulders (10 pm – 7 am + 10 am – 3 pm)",
-                "Unrestricted (cheapest hours)",
-            ]
-            ev_window = st.selectbox(
-                "Charging window",
-                ev_window_options,
-                index=ev_window_options.index(st.session_state.ev_window) if st.session_state.ev_window in ev_window_options else 0,
-                help=(
-                    "When the EV is allowed to charge. "
-                    "'Overnight' suits flat-rate or ToU tariffs. "
-                    "'Solar hours' maximises self-consumption with PV Buffer strategy. "
-                    "'Unrestricted' lets the Wholesale strategy schedule freely."
-                ),
-                key="ev_window",
-            )
-        else:
-            ev_daily_kwh = 0.0
-            ev_charge_rate_kw = 7.2
-            ev_window = "Overnight (10 pm – 6 am)"
+            if ev_enabled:
+                ev_daily_kwh = st.slider(
+                    "Daily charge requirement (kWh/day)", 2.0, 30.0, value=st.session_state.ev_daily_kwh, step=0.5,
+                    help=(
+                        "Energy needed per day. Typical Australian EV: ~40–50 km/day "
+                        "at ~16 kWh/100 km ≈ 7–8 kWh/day. Long-range or high-km "
+                        "drivers may need 12–20 kWh/day."
+                    ),
+                    key="ev_daily_kwh",
+                )
+                ev_charge_rate_kw = st.slider(
+                    "Max charge rate (kW)", 1.4, 22.0, value=st.session_state.ev_charge_rate_kw, step=0.2,
+                    help=(
+                        "Home charger power limit. "
+                        "1.4 kW = 10A slow; 7.2 kW = 32A single-phase (most common); "
+                        "22 kW = 32A three-phase."
+                    ),
+                    key="ev_charge_rate_kw",
+                )
+                with st.expander("☀️ Solar Charging Window", expanded=False):
+                    ev_window_options = [
+                        "Overnight (10 pm – 6 am)",
+                        "Solar hours (9 am – 4 pm)",
+                        "Off-peak shoulders (10 pm – 7 am + 10 am – 3 pm)",
+                        "Unrestricted (cheapest hours)",
+                    ]
+                    ev_window = st.selectbox(
+                        "Charging window",
+                        ev_window_options,
+                        index=ev_window_options.index(st.session_state.ev_window) if st.session_state.ev_window in ev_window_options else 0,
+                        help=(
+                            "When the EV is allowed to charge. "
+                            "'Overnight' suits flat-rate or ToU tariffs. "
+                            "'Solar hours' maximises self-consumption with PV Buffer strategy. "
+                            "'Unrestricted' lets the Wholesale strategy schedule freely."
+                        ),
+                        key="ev_window",
+                    )
+            else:
+                ev_daily_kwh = 0.0
+                ev_charge_rate_kw = 7.2
+                ev_window = "Overnight (10 pm – 6 am)"
 
         # ── Finance ───────────────────────────────────────────────
         st.header("📈 Finance")
@@ -1525,6 +1609,56 @@ def main():
         def _load_csvs(s, ji, je, ev):
             return load_from_csvs(s, ji, je, ev)
         df = _load_csvs(solar_csv, jemena_imp_csv, jemena_exp_csv, ev_csv)
+
+    # ── Inject actual NEM spot prices ────────────────────────────────────
+    # Replaces any slot-averaged spot_price_kwh embedded in the dataset with
+    # real 5-min NEM dispatch prices, aligned to the dataset's timestamps.
+    # This is essential for realistic Wholesale (Amber-style) simulations;
+    # the typical-year dataset suppresses price spikes by 3–5× via slot-averaging.
+    spot_price_source = "dataset-embedded (slot-averaged)"
+    if use_actual_prices:
+        prices_path = os.path.join(data_dir, prices_file)
+        if os.path.exists(prices_path):
+            @st.cache_data(show_spinner="Loading NEM spot prices…")
+            def _load_spot_prices(p: str) -> pd.Series:
+                dfp = pd.read_parquet(p)
+                dfp["timestamp"] = pd.to_datetime(dfp["timestamp"])
+                dfp = dfp.sort_values("timestamp").set_index("timestamp")
+                if "spot_price_kwh" not in dfp.columns:
+                    raise ValueError(
+                        f"Spot prices file '{p}' is missing column 'spot_price_kwh'. "
+                        "Run normalise_prices_to_5min.py to generate the correct file."
+                    )
+                return dfp["spot_price_kwh"]
+
+            try:
+                actual_prices = _load_spot_prices(prices_path)
+                df = df.copy()
+                data_ts = pd.DatetimeIndex(pd.to_datetime(df["timestamp"]))
+                aligned = actual_prices.reindex(data_ts, method="ffill")
+                # Fill any leading NaNs (timestamps before price series starts)
+                # with the series mean so simulation doesn't see NaN spot prices.
+                fill_val = float(actual_prices.mean())
+                df["spot_price_kwh"] = aligned.fillna(fill_val).values
+                n_years = actual_prices.index.year.nunique()
+                yr_min  = actual_prices.index.year.min()
+                yr_max  = actual_prices.index.year.max()
+                spot_price_source = (
+                    f"actual NEM ({yr_min}–{yr_max}, {n_years} yr, "
+                    f"avg ${actual_prices.mean():.4f}/kWh)"
+                )
+            except Exception as e:
+                st.warning(
+                    f"Could not load spot prices from `{prices_file}`: {e}. "
+                    "Falling back to dataset-embedded prices."
+                )
+        else:
+            st.warning(
+                f"Spot prices file not found: `{prices_path}`. "
+                "Falling back to dataset-embedded (slot-averaged) prices. "
+                "Wholesale results will be conservative — run "
+                "`normalise_prices_to_5min.py` to generate the prices file."
+            )
 
     hist_csv = os.path.join(data_dir, hist_file)
     available_years = sorted(df["year"].unique())
@@ -1602,6 +1736,7 @@ def main():
         initial_soc_pct=float(initial_soc),
         charge_rate_kw=charge_rate,
         discharge_rate_kw=discharge_rate,
+        grid_export_limit_kw=grid_export_limit,
         round_trip_efficiency=efficiency,
         installed_cost_aud=float(installed_cost),
         degradation_cost_per_kwh=degrad_cost,
@@ -1618,6 +1753,13 @@ def main():
         daily_supply=daily_supply,
         peak_start_hour=int(peak_start),
         peak_end_hour=int(peak_end),
+        free_start_hour=int(free_start),
+        free_end_hour=int(free_end),
+        export_start_hour=int(export_start),
+        export_end_hour=int(export_end),
+        bonus_start_hour=int(bonus_start),
+        bonus_end_hour=int(bonus_end),
+        bonus_import_amount=bonus_import_amount,
     )
     fin_cfg = FinanceConfig(
         analysis_years=analysis_years,
@@ -1640,6 +1782,19 @@ def main():
 
     # ── TAB: Summary ─────────────────────────────────────────────────
     with tab_summary:
+        # Spot price status — only highlighted for the wholesale strategy since
+        # it's the only one where the price series materially affects results.
+        if strategy == "Wholesale (Amber-style)":
+            if spot_price_source.startswith("actual"):
+                st.success(f"⚡ Spot prices: {spot_price_source}", icon="✅")
+            else:
+                st.warning(
+                    "⚠️ Spot prices: slot-averaged (typical year) — wholesale results "
+                    "will be conservative. Enable **actual NEM spot prices** in the "
+                    "Data sidebar to get realistic arbitrage estimates.",
+                    icon="⚠️",
+                )
+
         c1, c2, c3, c4, c5 = st.columns(5)
         c1.metric("Net Annual Benefit", _fmt_currency(summary.net_annual_benefit))
         c2.metric("Simple Payback", _fmt_years(summary.simple_payback_years))
@@ -1815,6 +1970,7 @@ def main():
                         initial_soc_pct=float(initial_soc),
                         charge_rate_kw=sc_capacity / 2.0,
                         discharge_rate_kw=sc_capacity / 2.0,
+                        grid_export_limit_kw=grid_export_limit,
                         round_trip_efficiency=efficiency,
                         installed_cost_aud=float(sc_cost),
                         degradation_cost_per_kwh=degrad_cost,
